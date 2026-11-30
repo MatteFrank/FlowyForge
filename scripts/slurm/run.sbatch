@@ -10,6 +10,8 @@
 # Project allocation and scheduling QoS; these are not the SSH login username.
 #SBATCH --account=kamiknows
 #SBATCH --qos=kamiknows
+# #SBATCH --account=icsc_bologan
+# #SBATCH --qos=icsc_bologan
 # CPU default matches the no-GPU resource default below. Preferred ML GPU runs:
 # sbatch --partition=bare-metal-GPU --gres=gpu:1 ... run.sbatch ... cuda
 # CNAF also provides all-nodes (site default); choose an explicit partition here.

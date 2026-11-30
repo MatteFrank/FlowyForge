@@ -438,13 +438,13 @@ Dopo il completamento, ispezione bounded e avvio esplicito dei run separati:
 
 ```bash
 # Override espliciti evitano di mescolare il pilot con il dataset TERABIT.
-.venv/bin/python scripts/run_classification.py --config configs/runs/collide_pilot.yaml --stage inspect --mode eos --data-root data/processed/collide_terabit --max-events-per-class 0 --partition-manifest data/processed/collide_terabit/partitions.json --view FullReco --output-dir outputs/terabit/preflight_fullreco
-.venv/bin/python scripts/run_classification.py --config configs/runs/collide_pilot.yaml --stage inspect --mode eos --data-root data/processed/collide_terabit --max-events-per-class 0 --partition-manifest data/processed/collide_terabit/partitions.json --view L1T --output-dir outputs/terabit/preflight_l1t
+.venv/bin/python scripts/run_classification.py --config configs/runs/collide_pilot.yaml --stage inspect --mode eos --data-root data/processed/collide_terabit --partition-manifest data/processed/collide_terabit/partitions.json --view FullReco --output-dir outputs/terabit/preflight_fullreco
+.venv/bin/python scripts/run_classification.py --config configs/runs/collide_pilot.yaml --stage inspect --mode eos --data-root data/processed/collide_terabit --partition-manifest data/processed/collide_terabit/partitions.json --view L1T --output-dir outputs/terabit/preflight_l1t
 
 # Allenamento opzionale: stesso manifest, una GPU per vista, output distinti.
-sbatch --partition=bare-metal-GPU --gres=gpu:1 --array=0-1%2 --job-name=ff-pretrain scripts/slurm/run.sbatch pretraining configs/runs/collide_pretraining.yaml outputs/terabit/pretraining cuda --mode eos --data-root data/processed/collide_terabit --max-events-per-class 0 --partition-manifest data/processed/collide_terabit/partitions.json
+sbatch --partition=bare-metal-GPU --gres=gpu:1 --array=0-1%2 --job-name=ff-pretrain scripts/slurm/run.sbatch pretraining configs/runs/collide_pretraining.yaml outputs/terabit/pretraining cuda --mode eos --data-root data/processed/collide_terabit --partition-manifest data/processed/collide_terabit/partitions.json
 # Dopo il pretraining: modificare linear_probe in finetune e scegliere un'altra root.
-sbatch --partition=bare-metal-GPU --gres=gpu:1 --array=0-1%2 --job-name=ff-probe scripts/slurm/run.sbatch classification configs/runs/collide_downstream.yaml outputs/terabit/linear_probe cuda --mode eos --data-root data/processed/collide_terabit --max-events-per-class 0 --partition-manifest data/processed/collide_terabit/partitions.json --downstream-mode linear_probe --encoder-checkpoint 'outputs/terabit/pretraining/{view}/encoder.pt'
+sbatch --partition=bare-metal-GPU --gres=gpu:1 --array=0-1%2 --job-name=ff-probe scripts/slurm/run.sbatch classification configs/runs/collide_downstream.yaml outputs/terabit/linear_probe cuda --mode eos --data-root data/processed/collide_terabit --partition-manifest data/processed/collide_terabit/partitions.json --downstream-mode linear_probe --encoder-checkpoint 'outputs/terabit/pretraining/{view}/encoder.pt'
 ```
 
 La preparazione non sottomette automaticamente alcun training. Questi comandi
@@ -618,7 +618,7 @@ di ripetere l'opzione CLI in `inspect` e `train`.
 | `--partition-manifest PATH` / YAML `partition_manifest` | Destinazione nuova nello stadio `partitions`; file da caricare in `inspect`/`train` |
 | `--seed` / YAML `seed` | Alla creazione determina campione e split; al riuso il seed del manifest governa le appartenenze, quello del run l'inizializzazione del modello |
 | `data.validation_fraction`, `data.test_fraction` | Default 0.2 e 0.2; il resto va al training. Devono essere positive, sommare a meno di 1 e coincidere con il manifest al riuso |
-| `sources.<mode>.max_events_per_class` / `--max-events-per-class` | Campionamento uniforme senza reinserimento entro i file forniti. YAML `null` o CLI `0`: tutti. Al riuso un cap esplicito diverso viene rifiutato; `null` riusa la selezione salvata |
+| `sources.<mode>.max_events_per_class` / `--max-events-per-class` (solo `--stage partitions`) | Cap prima dello split, conservato per preparazione/partizioni e configurazioni supervised legacy. YAML `null` o CLI `0`: tutti. Al riuso un cap YAML esplicito diverso viene rifiutato; `null` riusa la selezione salvata. Non è un limite del training downstream |
 | `--process NOME=PERCORSO`, `--mode eos --data-root ROOT`, `--process-name NOME` | Stesse sorgenti del runner esistente; richiede almeno due processi. Non è necessario preparare un nuovo export per Parquet locali/EOS già leggibili |
 | `--view FullReco` / `--view L1T`, limiti e unità del reader | Si applicano a `inspect`/`train`; non partecipano alla creazione delle appartenenze |
 
@@ -1011,9 +1011,11 @@ quindi non è necessariamente rapida su EOS. `train` può partire senza un prece
 Per file locali/EOS già leggibili configurare `sources.small.processes` con
 mapping espliciti, oppure usare `--mode eos --data-root /percorso/montato`
 e `--process-name NOME` ripetuto. Sono supportati anche `--process "NOME=PATH"`,
-`--partition-manifest PATH` e `--max-events-per-class N`. I processi e il cap devono
-essere compatibili con le partizioni esistenti; il cap non seleziona nuovamente
-gli eventi. Identità e contenuti devono coincidere anche dopo una rilocazione.
+`--partition-manifest PATH`. Il pretraining usa l'intero split train già salvato;
+non accetta opzioni CLI di campionamento. Sono riutilizzabili anche partizioni
+create in precedenza con un cap. Con un manifest indicato non viene aggiunto il
+default small di 128 eventi; lasciare `sources.<mode>.max_events_per_class: null`
+per riusare le appartenenze salvate. Identità e contenuti devono coincidere anche dopo una rilocazione.
 Il runner non monta EOS, non usa `root://` e non invia job allo scheduler.
 
 ### Cosa viene nascosto e come si calcola la loss
@@ -1359,8 +1361,8 @@ scegliere altri nomi:
 ```text
 python scripts/make_tiny_parquet_sample.py --output-dir data/samples/pretraining_tiny --events-per-class 20 --files-per-class 1
 python scripts/run_classification.py --config configs/runs/local.yaml --stage partitions --process background=data/samples/pretraining_tiny/background --process signal=data/samples/pretraining_tiny/signal --max-events-per-class 20 --partition-manifest data/samples/pretraining_tiny/partitions.json
-python scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml --process background=data/samples/pretraining_tiny/background --process signal=data/samples/pretraining_tiny/signal --max-events-per-class 20 --partition-manifest data/samples/pretraining_tiny/partitions.json --view FullReco --epochs 1 --batch-size 8 --device cpu --output-dir outputs/perceiver/pretraining_tiny_fullreco
-python scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml --process background=data/samples/pretraining_tiny/background --process signal=data/samples/pretraining_tiny/signal --max-events-per-class 20 --partition-manifest data/samples/pretraining_tiny/partitions.json --view L1T --epochs 1 --batch-size 8 --device cpu --output-dir outputs/perceiver/pretraining_tiny_l1t
+python scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml --process background=data/samples/pretraining_tiny/background --process signal=data/samples/pretraining_tiny/signal --partition-manifest data/samples/pretraining_tiny/partitions.json --view FullReco --epochs 1 --batch-size 8 --device cpu --output-dir outputs/perceiver/pretraining_tiny_fullreco
+python scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml --process background=data/samples/pretraining_tiny/background --process signal=data/samples/pretraining_tiny/signal --partition-manifest data/samples/pretraining_tiny/partitions.json --view L1T --epochs 1 --batch-size 8 --device cpu --output-dir outputs/perceiver/pretraining_tiny_l1t
 python -m pytest tests/test_masked_pretraining.py -q
 python -m pytest tests/ -q
 ```
@@ -1712,6 +1714,89 @@ split; non costituisce una garanzia di replay bit a bit con più worker.
 Nessun training sul pilot reale né prova CUDA/MPS è stato avviato. Rimangono
 warning di deprecazione Matplotlib/Pillow nella produzione dei PDF.
 
+### Downstream con pochi eventi etichettati, senza ripetere il pretraining
+
+`configs/runs/collide_downstream.yaml` espone `downstream.max_train_events: null`.
+L'override `--max-train-events-downstream N` imposta un massimo di **N eventi di
+training per classe**, solo nelle modalità `scratch`, `linear_probe`, `finetune`.
+CLI prevale su YAML; `null`/opzione assente e CLI `0` usano tutto il training.
+Sono accettati interi positivi; se una classe ha meno di N eventi train, li usa
+tutti. Validation e test restano completi e non cambiano le partizioni.
+
+La selezione viene calcolata una volta prima del training: per ogni processo si
+ordinano gli ID train per SHA256 di `[seed, processo, event_id]` e si prendono i
+primi N. L'ID risolve eventuali parità di hash; gli indici scelti vengono poi
+riordinati per la lettura streaming. A parità di seed e partizioni, FullReco e
+L1T scelgono gli stessi eventi; il sottoinsieme N=500 è incluso in N=1000.
+Cambiano gli ordini di shuffle delle epoche, non gli eventi scelti. Il meccanismo
+funziona anche con worker del DataLoader e materializza solo ID/indici.
+
+Il reader riceve una copia degli indici del solo train. `partitions.json`, il suo
+SHA256 e `dataset_manifest.json` conservano l'intero binding; il contratto e la
+provenienza di `encoder.pt` restano quelli del pretraining completo. Non occorre
+ricreare le partizioni o ripetere il pretraining. Il nuovo limite non è accettato
+dal pretraining né dal supervised legacy con testa MLP. Il vecchio
+`--max-events-per-class` è riservato a `run_classification.py --stage partitions`;
+i cap YAML legacy/preparazione e i manifest precedentemente creati con cap restano
+supportati. Con partizioni indicate, `small` non aggiunge il cap implicito 128.
+
+Esempi FullReco, con campione/partizioni pilot e encoder già disponibili:
+
+```bash
+python scripts/run_classification.py --config configs/runs/collide_downstream.yaml --view FullReco --downstream-mode scratch --max-train-events-downstream 500 --output-dir outputs/perceiver/limited_fullreco_scratch
+python scripts/run_classification.py --config configs/runs/collide_downstream.yaml --view FullReco --downstream-mode linear_probe --encoder-checkpoint outputs/perceiver/pretraining_fullreco/encoder.pt --max-train-events-downstream 500 --output-dir outputs/perceiver/limited_fullreco_linear_probe
+python scripts/run_classification.py --config configs/runs/collide_downstream.yaml --view FullReco --downstream-mode finetune --encoder-checkpoint outputs/perceiver/pretraining_fullreco/encoder.pt --max-train-events-downstream 500 --output-dir outputs/perceiver/limited_fullreco_finetune
+```
+
+Per l'ispezione aggiungere `--stage inspect`; per L1T cambiare `--view L1T`, usare
+`pretraining_l1t/encoder.pt` e directory di output distinte. Per un altro campione
+specificare `--mode eos --data-root ... --partition-manifest ...` in tutti i run.
+Conservare medesimi seed, N e protocollo per il confronto. `evaluate` usa il
+checkpoint salvato, quindi non accetta nuovi limiti di training.
+
+La sezione `downstream_training` in `preflight.json`, `metrics.json` e nel best
+checkpoint registra limite richiesto, conteggi per classe, seed, algoritmo e
+`event_ids_sha256`. Il resume checkpoint la conserva negli `initial_metadata`
+e nel best snapshot. I conteggi di training nelle metriche sono quelli realmente
+selezionati, mentre i conteggi del manifest completo restano originali.
+`--resume .../last_checkpoint.pt` richiede lo stesso N/seed/sottoinsieme; si può
+aumentare solo l'orizzonte totale `--epochs`, come prima. Il confronto verifica
+la selezione ricalcolata dal binding contro i metadati e rifiuta N, seed o digest
+diversi. Vecchi checkpoint senza questi metadati sono interpretati come unlimited;
+i formati checkpoint non cambiano.
+
+```bash
+python scripts/run_classification.py --stage compare-transfer --run-dir outputs/perceiver/limited_fullreco_scratch --run-dir outputs/perceiver/limited_fullreco_linear_probe --run-dir outputs/perceiver/limited_fullreco_finetune --output-dir outputs/perceiver/limited_fullreco_comparison
+
+sbatch --partition=bare-metal-GPU --gres=gpu:1 \
+  --array=0-1%2 --time=24:00:00 --mem=32G --job-name=ff-finetune-5k \
+  scripts/slurm/run.sbatch \
+  classification configs/runs/collide_downstream.yaml \
+  outputs/terabit/finetune_5k cuda \
+  --mode eos --data-root data/processed/collide_terabit \
+  --partition-manifest data/processed/collide_terabit/partitions.json \
+  --downstream-mode finetune --max-train-events-downstream 5000 \
+  --encoder-checkpoint 'outputs/terabit/pretraining/{view}/encoder.pt'
+```
+
+N indica gli eventi **dopo** lo split: su un pilot da 5.000 eventi totali per
+classe, N=5.000 usa tutto il train disponibile, non 5.000 eventi train. Un limite
+uguale per classe può cambiare le proporzioni del training. Nessun peso fisico o
+iperparametro viene modificato; il test resta escluso dalla scelta del checkpoint.
+
+Verifica mirata del 30 novembre 2026: **56 test passati** su CPU e dati sintetici
+(8 casi downstream selezionati e 48 regressioni Slurm, classificazione, resume e
+pretraining). Verificati prefissi annidati, entrambe le viste, worker 0/1,
+conteggi e identità di validation/test, resume, confronto e checkpoint unlimited
+precedenti. Passati anche `bash -n scripts/slurm/run.sbatch`, parsing della
+sintassi Python e help CLI. Non è stata eseguita la suite completa né usata
+alcuna risorsa CNAF/GPU. Restano warning di deprecazione Matplotlib/Pillow.
+Per ripetere gli 8 casi downstream:
+
+```bash
+python3 -m pytest tests/test_downstream_transfer.py -k 'subsampl or cli_modes or independently_valid_but_different_experiments' -q
+```
+
 ### Verifiche downstream effettivamente eseguite
 
 Il 12 novembre 2026 sono stati eseguiti smoke CLI **solo su CPU e dati sintetici**,
@@ -1756,10 +1841,14 @@ checkpoint autonomi, CLI e compatibilità legacy.
 Su un nodo autorizzato dove i Parquet sono leggibili come file locali, controllare
 il percorso e i processi. Il root seguente è il default del progetto, da confermare
 sul sito. Nessun accesso EOS viene eseguito dall'installazione o dai test.
+Per questo esempio supervised legacy senza partizioni portabili, impostare prima
+`sources.eos.max_events_per_class: 1000` in `configs/runs/classification.yaml`.
+Il cap di questo workflow agisce prima dello split; per il downstream con encoder
+pretrained usare invece il limite del solo train descritto sopra.
 
 ```text
 python scripts/run_classification.py --mode eos --stage inspect --data-root /eos/project/f/foundational-model-dataset/samples/ --output-dir outputs/perceiver/eos_pilot
-python scripts/run_classification.py --mode eos --stage train --data-root /eos/project/f/foundational-model-dataset/samples/ --max-events-per-class 1000 --epochs 3 --batch-size 16 --device auto --output-dir outputs/perceiver/eos_pilot
+python scripts/run_classification.py --mode eos --stage train --data-root /eos/project/f/foundational-model-dataset/samples/ --epochs 3 --batch-size 16 --device auto --output-dir outputs/perceiver/eos_pilot
 ```
 
 Il discovery interpreta le directory dei processi come classi: verificare
@@ -1769,14 +1858,15 @@ con `--process "classe_a=/percorso/a" --process "classe_b=/percorso/b"`.
 Su HPC-bubble o un altro cluster cambiano solo i percorsi e le risorse disponibili;
 non occorre codice specifico per il cluster. Non sono supportati URL `root://`.
 
-Dopo il pilot, esempio di full run su nodo GPU:
+Dopo il pilot, impostare `sources.eos.max_events_per_class: null` nello stesso
+YAML per il full run su nodo GPU:
 
 ```text
-python scripts/run_classification.py --mode eos --stage train --data-root /eos/project/f/foundational-model-dataset/samples/ --max-events-per-class 0 --epochs 20 --batch-size 64 --device cuda:0 --output-dir outputs/perceiver/eos_full
+python scripts/run_classification.py --mode eos --stage train --data-root /eos/project/f/foundational-model-dataset/samples/ --epochs 20 --batch-size 64 --device cuda:0 --output-dir outputs/perceiver/eos_full
 python scripts/run_classification.py --stage evaluate --checkpoint outputs/perceiver/eos_full/checkpoint.pt --device cuda:0 --output-dir outputs/perceiver/eos_full_evaluation
 ```
 
-`--max-events-per-class 0` include tutti gli eventi dei processi selezionati.
+Il cap YAML `null` include tutti gli eventi dei processi selezionati.
 Il reader costruisce batch progressivamente; non carica tutti gli eventi in RAM.
 La scansione iniziale dei footer interessa comunque tutti i file selezionati.
 
@@ -1922,8 +2012,11 @@ di array diversi da 0/1 vengono rifiutati.
 
 Opzioni del runner inoltrate: `--epochs`, `--batch-size`, `--num-workers`,
 `--seed`, `--partition-manifest`, `--data-root`, `--mode`, `--model-config`,
-`--process` ripetibile, `--process-name` ripetibile, `--max-events-per-class`,
+`--process` ripetibile, `--process-name` ripetibile,
 `--downstream-mode`, `--encoder-checkpoint`, `--stage train|inspect`.
+`--max-train-events-downstream N` viene inoltrato solo per `classification` e
+richiede una modalità downstream nel YAML o tramite `--downstream-mode`.
+Il wrapper rifiuta `--max-events-per-class` e il pretraining non accetta il nuovo limite.
 Usare due token (`--epochs 3`, non `--epochs=3`). Le opzioni specifiche di
 classificazione restano disponibili solo per quel runner. `--view`, `--device`,
 `--output-dir`, `--config` e `--resume` sono gestiti dallo script. Le altre fasi

@@ -271,7 +271,10 @@ def _verify_downstream_checkpoint(directory, metrics):
     """Cross-check recorded protocol, freezing and fingerprints against saved weights."""
     import torch
     from flowyforge.model_plugins.foundation_encoder import encoder_contract
-    from flowyforge.training.classification_run import _make_model, _parameter_counts, _initial_state_digest, _training_protocol
+    from flowyforge.training.classification_run import (
+        _make_model, _parameter_counts, _initial_state_digest, _training_protocol,
+        _downstream_training_subset, _check_training_subset,
+    )
     from flowyforge.data_plugins.collide_v2.streaming import _reader_config
 
     checkpoint_path = directory / "checkpoint.pt"
@@ -299,6 +302,9 @@ def _verify_downstream_checkpoint(directory, metrics):
         or metrics["view"] != contract["reader"]["view"]):
         raise ValueError("Downstream input contract, head or training protocol is inconsistent.")
     manifest = json.loads((directory / "dataset_manifest.json").read_text())
+    _, selection = _downstream_training_subset(manifest, config)
+    _check_training_subset(checkpoint.get("downstream_training"), selection)
+    _check_training_subset(metrics.get("downstream_training"), selection)
     if manifest["reader"] != _reader_config(**contract["reader"]):
         raise ValueError("Downstream reader binding differs from the encoder contract.")
     for key in ("signal_process", "background_acceptance", "min_background_events"):
@@ -340,6 +346,7 @@ def _verify_downstream_checkpoint(directory, metrics):
         for key in ("accuracy", "macro_f1", "num_events"):
             if recomputed[key] != metrics[split][key]:
                 raise ValueError(f"Recorded {split} {key} differs from confusion counts.")
+    return selection
 
 
 def compare_downstream_runs(run_dirs, output_dir):
@@ -355,14 +362,15 @@ def compare_downstream_runs(run_dirs, output_dir):
     output = Path(output_dir).expanduser().resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise FileExistsError("Comparison output must be new or empty; refusing to overwrite existing artifacts.")
-    runs, scored = {}, {}
+    runs, scored, selections = {}, {}, {}
     for directory in paths:
         metrics, arrays = _load_comparison_run(directory, require_scratch=False)
-        _verify_downstream_checkpoint(directory, metrics)
+        selection = _verify_downstream_checkpoint(directory, metrics)
         mode = metrics["downstream"]["mode"]
         if mode in runs:
             raise ValueError(f"Duplicate downstream mode: {mode}.")
         runs[mode], scored[mode] = metrics, arrays
+        selections[mode] = selection
     modes = ("scratch", "linear_probe", "finetune")
     if set(runs) != set(modes):
         raise ValueError("Transfer comparison requires scratch, linear_probe and finetune.")
@@ -376,6 +384,8 @@ def compare_downstream_runs(run_dirs, output_dir):
                 raise ValueError(f"Downstream runs are not comparable: evaluation.{key} differs.")
         if metrics["downstream"]["initial_head_sha256"] != reference["downstream"]["initial_head_sha256"]:
             raise ValueError("Downstream runs must start with the same fresh linear head.")
+    if any(value != selections["scratch"] for value in selections.values()):
+        raise ValueError("Downstream runs are not comparable: training subset differs.")
     probe, tuned = (runs[mode]["downstream"] for mode in ("linear_probe", "finetune"))
     if (probe["encoder_source"]["sha256"] != tuned["encoder_source"]["sha256"]
         or probe["initial_encoder_sha256"] != tuned["initial_encoder_sha256"]
@@ -402,6 +412,7 @@ def compare_downstream_runs(run_dirs, output_dir):
     comparison = {"version": 1, "kind": "downstream_transfer_comparison", "run_dirs": list(map(str, paths)),
                   "view": reference["view"], "partition_sha256": reference["partition_sha256"],
                   "training_protocol": reference["training_protocol"], "input_contract": reference["input_contract"],
+                  "downstream_training": selections["scratch"],
                   "verified": ["identical selected event IDs, split memberships, labels and task",
                                "identical input contract, view, signal and optimization protocol",
                                "same fresh linear head; same pretrained encoder for linear_probe/finetune",

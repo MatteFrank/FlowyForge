@@ -21,7 +21,6 @@ def main():
     parser.add_argument("--data-root")
     parser.add_argument("--process", action="append", metavar="NAME=PATH_OR_GLOB")
     parser.add_argument("--process-name", action="append")
-    parser.add_argument("--max-events-per-class", type=int)
     parser.add_argument("--device", help="auto, cpu, cuda[:index], or mps")
     for name in ("epochs", "batch-size", "num-workers", "seed"):
         parser.add_argument("--" + name, type=int)

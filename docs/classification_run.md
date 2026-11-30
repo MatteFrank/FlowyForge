@@ -55,6 +55,9 @@ passarli con `--process`. Gli argomenti CLI prevalgono sullo YAML. Il seed prede
 
 Sostituire i percorsi segnaposto con due file, directory o glob di Parquet originali.
 Ogni `--process NOME=PERCORSO` definisce una classe; racchiudere i glob tra apici.
+Il config legacy `classification.yaml` imposta già
+`sources.small.max_events_per_class: 128`; modificare quel valore nello YAML se
+necessario. `--max-events-per-class` è ora riservato a `--stage partitions`.
 
 ```bash
 python scripts/run_classification.py \
@@ -62,7 +65,6 @@ python scripts/run_classification.py \
   --mode small --stage inspect \
   --process "signal=/percorso/reale/signal/*.parquet" \
   --process "background=/percorso/reale/background/*.parquet" \
-  --max-events-per-class 128 \
   --output-dir outputs/classification/small
 ```
 
@@ -76,7 +78,6 @@ python scripts/run_classification.py \
   --mode small --stage train \
   --process "signal=/percorso/reale/signal/*.parquet" \
   --process "background=/percorso/reale/background/*.parquet" \
-  --max-events-per-class 128 \
   --epochs 2 --batch-size 16 --device cpu \
   --output-dir outputs/classification/small
 ```
@@ -183,12 +184,44 @@ pretraining o loss fra viste viene aggiunto da questa API.
 
 ## 3. Pilot rappresentativo dei file forniti
 
+### Limite downstream sul solo train
+
+Con `collide_downstream.yaml`, usare `downstream.max_train_events: N` oppure
+`--max-train-events-downstream N` per scratch/linear probe/fine-tuning. È un
+limite per classe applicato **dopo** il binding delle partizioni; `null`/CLI `0`
+significa unlimited. Il manifest condiviso rimane completo e l'encoder pretrained
+non cambia contratto. Il supervised legacy descritto di seguito mantiene invece
+il suo cap YAML prima dello split.
+
+`classification_run._downstream_training_subset()` ordina gli ID train per
+SHA256 del JSON compatto `[seed, process_name, event_id]`, con ID come tie-breaker,
+e prende il prefisso N. Ordina poi gli indici fisici per `_iter_process`, che usa
+`split_indices` espliciti. Si copiano solo gli indici/count train: non si usa
+`selected_override`, non si modifica il reader né il manifest persistito.
+Prefissi annidati, viste e worker condividono la stessa selezione; lo shuffle
+delle epoche rimane quello esistente.
+
+`downstream_training` registra limite, conteggi effettivi, seed, algoritmo e
+SHA256 del JSON compatto degli ID selezionati ordinati. La metadata è salvata in
+preflight, metriche e checkpoint; resume/evaluate/compare-transfer la ricalcolano
+dal binding completo. Cambiare limite/seed richiede un nuovo run. Gli artefatti
+precedenti senza metadata sono accettati solo come unlimited; i formati restano
+best v2 e resume v1. Validation/test e selezione tramite validation loss restano
+invariati. I protocolli unlimited precedenti rimangono confrontabili.
+
+Per sintassi CLI, tre modalità e array Slurm vedere
+[gli esempi downstream nel README](../README.md#downstream-con-pochi-eventi-etichettati-senza-ripetere-il-pretraining).
+
+Per questo workflow supervised legacy senza partizioni portabili, impostare
+`sources.eos.max_events_per_class: 10000` in `configs/runs/classification.yaml`
+prima di eseguire il comando. Per il downstream con manifest esistente usare
+invece `downstream.max_train_events` (descritto sopra).
+
 ```bash
 python scripts/run_classification.py \
   --config configs/runs/classification.yaml \
   --mode eos --stage train \
   --data-root /eos/project/f/foundational-model-dataset/samples/ \
-  --max-events-per-class 10000 \
   --epochs 5 --batch-size 64 --device auto \
   --output-dir outputs/classification/eos_pilot
 ```
@@ -211,17 +244,18 @@ gli iperparametri; mantenere il test per la valutazione finale.
 
 ## 4. Full run in streaming su GPU
 
+Ripristinare `sources.eos.max_events_per_class: null` nello YAML prima del full run.
+
 ```bash
 python scripts/run_classification.py \
   --config configs/runs/classification.yaml \
   --mode eos --stage train \
   --data-root /eos/project/f/foundational-model-dataset/samples/ \
-  --max-events-per-class 0 \
   --epochs 20 --batch-size 64 --device cuda:0 \
   --output-dir outputs/classification/eos_full
 ```
 
-`0` sulla CLI oppure `null` nello YAML include tutti gli eventi delle classi
+`null` nel cap YAML include tutti gli eventi delle classi
 selezionate. Gli split usano una permutazione deterministica non lineare degli
 indici per processo, con conteggi esatti: nel full run legacy non viene conservato un
 array di indici lungo quanto il dataset. Il manifest congela l'ordine dei file,

@@ -38,4 +38,5 @@ evaluation:
 
 downstream:
   mode: scratch
+  max_train_events: null  # Per class, train split ONLY; immutable validation/test remain complete.
   encoder_checkpoint: null  # Required for linear_probe/finetune; path relative to cwd.

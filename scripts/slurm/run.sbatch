@@ -101,7 +101,9 @@ while (( $# )); do
     case "$option" in
         # Wrapper-only override: never forward this option to either Python CLI.
         --python) python_bin=$value; continue;;
-        --epochs|--batch-size|--seed|--partition-manifest|--data-root|--mode|--model-config|--process|--process-name|--max-events-per-class|--downstream-mode) ;;
+        --epochs|--batch-size|--seed|--partition-manifest|--data-root|--mode|--model-config|--process|--process-name|--downstream-mode) ;;
+        --max-train-events-downstream)
+            [[ $runner == classification ]] || { echo "--max-train-events-downstream requires classification/downstream." >&2; exit 2; };;
         --num-workers) worker_override=$value;;
         --stage) stage=$value; [[ $stage == train || $stage == inspect ]] || { echo "Only train/inspect are supported." >&2; exit 2; };;
         --encoder-checkpoint) value=${value//\{view\}/$view_dir};;

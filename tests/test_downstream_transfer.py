@@ -308,15 +308,174 @@ def test_cli_modes_inspection_and_protection(pilot, tmp_path):
     config = config_for(pilot, "linear_probe")
     command = [sys.executable, str(REPO / "scripts/run_classification.py"), "--config", str(pilot[1]),
                "--stage", "inspect", "--downstream-mode", "linear_probe", "--encoder-checkpoint",
-               config["downstream"]["encoder_checkpoint"], "--output-dir", str(tmp_path / "inspect")]
+               config["downstream"]["encoder_checkpoint"], "--output-dir", str(tmp_path / "inspect"),
+               "--max-train-events-downstream", "2"]
     completed = subprocess.run(command, cwd=REPO, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
+    preflight = json.loads((tmp_path / "inspect/preflight.json").read_text())
+    assert preflight["downstream_training"]["counts_per_class"] == {"background": 2, "signal": 2}
     assert not (tmp_path / "inspect/checkpoint.pt").exists()
     command[command.index("inspect")] = "train"
     completed = subprocess.run(command + ["--epochs", "1"], cwd=REPO, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
     repeated = subprocess.run(command, cwd=REPO, capture_output=True, text=True)
     assert repeated.returncode == 1 and "overwrite" in repeated.stderr
+
+
+def test_downstream_subsampling_memberships_workers_and_nested_prefixes(pilot):
+    selections = []
+    for view in ("FullReco", "L1T"):
+        config = config_for(pilot, "scratch", view=view)
+        manifest = json.loads((pilot[0] / f"pretrain_{view}/dataset_manifest.json").read_text())
+        before = copy.deepcopy(manifest)
+        unlimited, all_meta = runner._downstream_training_subset(manifest, config)
+        assert unlimited is manifest
+        config["downstream"]["max_train_events"] = 0
+        assert runner._downstream_training_subset(manifest, config) == (manifest, all_meta)
+        def ids(binding, split):
+            return {p["name"]: {key for i, key in enumerate([k for f in p["files"] for k in f["event_ids"]])
+                                if i in p["split_indices"][split]} for p in binding["processes"]}
+        previous = {name: set() for name in manifest["label_map"]}
+        for limit in (2, 5, 100):
+            config["downstream"]["max_train_events"] = limit
+            selected, metadata = runner._downstream_training_subset(manifest, config)
+            current = ids(selected, "train")
+            assert all(previous[name] <= current[name] <= ids(manifest, "train")[name] for name in current)
+            assert metadata["counts_per_class"] == {p["name"]: min(limit, p["split_counts"]["train"]) for p in manifest["processes"]}
+            assert selected["partition_sha256"] == pilot[2]["sha256"]
+            assert all(ids(selected, split) == ids(manifest, split) for split in ("validation", "test"))
+            assert (selected, metadata) == runner._downstream_training_subset(manifest, config)
+            previous = current
+            if limit == 2:
+                selections.append(metadata)
+                for workers in (0, 1):
+                    config["training"]["num_workers"] = workers
+                    loader = runner._loader(selected, config, "train")
+                    for epoch in (1, 2):
+                        loader.dataset.set_epoch(epoch)
+                        observed = [e["event_id"] for batch in loader for e in batch.metadata["events"]]
+                        assert len(observed) == 4 and set(observed) == set.union(*current.values())
+        assert manifest == before
+    assert selections[0] == selections[1]
+
+
+def test_subsampling_config_precedence_caps_and_invalid_values(pilot, tmp_path):
+    from flowyforge.data_plugins.collide_v2.streaming import bind_partition_manifest
+    raw = yaml.safe_load(pilot[1].read_text())
+    raw["sources"]["small"].pop("max_events_per_class")
+    raw["downstream"]["max_train_events"] = 5
+    capped = create_partition_manifest({**raw["sources"]["small"], "max_events_per_class": 9})
+    save_partition_manifest(capped, tmp_path / "capped.json")
+    raw["partition_manifest"] = str(tmp_path / "capped.json")
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    config = runner.load_run_config(path)
+    assert config["source"]["max_events_per_class"] is None  # No implicit small-mode cap of 128.
+    binding = bind_partition_manifest(capped, config["source"], **{k: v for k, v in runner._reader_settings(config).items() if k != "read_batch_size"})
+    assert binding["split_counts"] == capped["split_counts"]
+    assert runner.load_run_config(path, {"max_train_events_downstream": 2})["downstream"]["max_train_events"] == 2
+    assert runner.load_run_config(path, {"max_train_events_downstream": 0})["downstream"]["max_train_events"] is None
+    for invalid in (-1, True, 1.5, "2"):
+        with pytest.raises(ValueError, match="max_train_events"):
+            runner.load_run_config(path, {"max_train_events_downstream": invalid})
+        raw["downstream"]["max_train_events"] = invalid
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match="max_train_events"):
+            runner.load_run_config(path)
+    raw.pop("downstream")
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="requires downstream"):
+        runner.load_run_config(path, {"max_train_events_downstream": 2})
+    pretraining = load_pretraining_config(path)
+    assert pretraining["source"]["max_events_per_class"] is None
+    with pytest.raises(ValueError, match="not supported by pretraining"):
+        load_pretraining_config(path, {"max_train_events_downstream": 2})
+    for script, args in (("run_pretraining.py", ["--max-events-per-class", "2"]),
+                         ("run_pretraining.py", ["--max-train-events-downstream", "2"]),
+                         ("run_classification.py", ["--stage", "inspect", "--max-events-per-class", "2"]),
+                         ("run_classification.py", ["--stage", "partitions", "--max-train-events-downstream", "2"])):
+        result = subprocess.run([sys.executable, str(REPO / "scripts" / script), *args], capture_output=True, text=True)
+        assert result.returncode != 0 and ("only supported" in result.stderr or "unrecognized arguments" in result.stderr)
+
+
+def test_subsampling_cpu_training_resume_evaluation_and_comparison(pilot, tmp_path, monkeypatch):
+    # Exercise the real models/readers, keeping training to one tiny batch/epoch.
+    monkeypatch.setattr(runner, "write_classification_report", lambda *args: None)
+    outputs, results = [], []
+    for mode in MODES:
+        config = config_for(pilot, mode, output=tmp_path / mode)
+        config["training"]["epochs"] = 1
+        config["downstream"]["max_train_events"] = 2
+        output = Path(config["output_dir"])
+        result = runner.run_classification(config)
+        assert result["history"][0]["train_num_events"] == 4
+        assert result["split_class_counts"]["train"] == {"background": 2, "signal": 2}
+        assert result["partition_sha256"] == pilot[2]["sha256"]
+        assert json.loads((output / "partitions.json").read_text()) == pilot[2]
+        for split in ("validation", "test"):
+            _, ids, labels, _ = read_evaluation_scores(output / result[split]["score_manifest"])
+            assert dict(zip(ids, labels.tolist())) == {e["id"]: p["label"] for p in pilot[2]["processes"] for e in p["events"] if e["split"] == split}
+        if mode != "scratch":
+            assert result["downstream"]["encoder_source"]["provenance"]["partition_sha256"] == pilot[2]["sha256"]
+        if mode == "linear_probe":
+            assert result["downstream"]["initial_encoder_sha256"] == result["downstream"]["selected_encoder_sha256"]
+        saved = torch.load(output / "checkpoint.pt", weights_only=True)
+        assert saved["downstream_training"] == result["downstream_training"]
+        config["training"]["epochs"] = 2
+        different = copy.deepcopy(config)
+        different["downstream"]["max_train_events"] = 3
+        with pytest.raises(ValueError, match="resume configuration/protocol"):
+            runner.run_classification(different, resume=output / "last_checkpoint.pt")
+        resumed = runner.run_classification(config, resume=output / "last_checkpoint.pt")
+        assert resumed["downstream_training"] == result["downstream_training"]
+        assert resumed["history"][:1] == result["history"]
+        assert [h["train_num_events"] for h in resumed["history"]] == [4, 4]
+        outputs.append(output)
+        results.append(resumed)
+    compared = compare_downstream_runs(outputs, tmp_path / "comparison")
+    assert compared["downstream_training"] == results[0]["downstream_training"]
+    evaluation = runner.evaluate_run(outputs[1] / "checkpoint.pt", output_dir=tmp_path / "evaluation", device="cpu")
+    assert evaluation["downstream_training"] == results[1]["downstream_training"]
+    # A valid run with a different subset must fail comparison, not just tampered metadata.
+    different["output_dir"] = str(tmp_path / "different_subset")
+    runner.run_classification(different)
+    with pytest.raises(ValueError, match="training subset|training_protocol"):
+        compare_downstream_runs([*outputs[:2], tmp_path / "different_subset"], tmp_path / "bad_compare")
+    metrics_path = outputs[0] / "metrics.json"
+    metrics = json.loads(metrics_path.read_text())
+    metrics["downstream_training"]["event_ids_sha256"] = "changed"
+    metrics_path.write_text(json.dumps(metrics))
+    with pytest.raises(ValueError, match="training subset"):
+        compare_downstream_runs(outputs, tmp_path / "bad_digest")
+
+
+def test_subsampling_old_unlimited_checkpoint_evaluation_and_resume(pilot, tmp_path, monkeypatch):
+    from flowyforge.training.checkpointing import state_digest
+    monkeypatch.setattr(runner, "write_classification_report", lambda *args: None)
+    config = config_for(pilot, "scratch", output=tmp_path / "old_run")
+    config["training"]["epochs"] = 1
+    original = runner.run_classification(config)
+    output = Path(config["output_dir"])
+    last = torch.load(output / "last_checkpoint.pt", weights_only=True)
+    # Recreate the previous v2/last-v1 layout, with no new fields and the original
+    # resume protocol (which retained the source cap).
+    for item in (last["config"], last["best_checkpoint"]["config"]):
+        item["downstream"].pop("max_train_events", None)
+    last["initial_metadata"].pop("downstream_training")
+    last["best_checkpoint"].pop("downstream_training")
+    last["protocol"] = copy.deepcopy(last["config"])
+    for key in ("config_path", "model_config_path", "output_dir"):
+        last["protocol"].pop(key, None)
+    last["protocol"]["training"].pop("epochs")
+    last["state_sha256"] = state_digest({k: v for k, v in last.items() if k != "state_sha256"})
+    torch.save(last, output / "last_checkpoint.pt")
+    torch.save(last["best_checkpoint"], output / "checkpoint.pt")
+    evaluated = runner.evaluate_run(output / "checkpoint.pt", output_dir=tmp_path / "evaluated", device="cpu")
+    assert evaluated["downstream_training"] == original["downstream_training"]
+    config["training"]["epochs"] = 2
+    resumed = runner.run_classification(config, resume=output / "last_checkpoint.pt")
+    assert resumed["downstream_training"] == original["downstream_training"]
+    assert [h["train_num_events"] for h in resumed["history"]] == [24, 24]
 
 
 @pytest.mark.parametrize("difference", ["seed", "signal", "encoder"])

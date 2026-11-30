@@ -22,7 +22,9 @@ def parse_args() -> argparse.Namespace:
                         help="Repeat for each class. Overrides the selected YAML process map; quote globs.")
     parser.add_argument("--data-root", help="EOS/local root for process directory discovery.")
     parser.add_argument("--process-name", action="append", help="Select a discovered process; repeat as needed.")
-    parser.add_argument("--max-events-per-class", type=int, help="Uniform per-class sample cap; 0 means all events.")
+    parser.add_argument("--max-events-per-class", type=int, help="Partition creation ONLY: per-class cap before splitting; 0 means all events.")
+    parser.add_argument("--max-train-events-downstream", type=int,
+                        help="Downstream scratch/linear_probe/finetune: at most N train events per class; 0 means unlimited.")
     parser.add_argument("--view", choices=("FullReco", "L1T"))
     parser.add_argument("--model-config", help="Model YAML; CLI paths are relative to the working directory.")
     parser.add_argument("--epochs", type=int, help="Total training horizon, including epochs already completed before --resume.")
@@ -41,6 +43,10 @@ def main() -> int:
     from flowyforge.core.config import load_yaml
 
     try:
+        if args.max_events_per_class is not None and args.stage != "partitions":
+            raise ValueError("--max-events-per-class is only supported with --stage partitions; for downstream use --max-train-events-downstream.")
+        if args.max_train_events_downstream is not None and args.stage not in {"train", "inspect"}:
+            raise ValueError("--max-train-events-downstream is only supported for downstream train/inspect.")
         if args.resume and args.stage != "train":
             raise ValueError("--resume is only supported with --stage train.")
         if args.stage in {"compare", "compare-transfer"}:

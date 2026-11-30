@@ -14,7 +14,7 @@ sources:
   eos:
     root: /eos/project/f/foundational-model-dataset/samples/
     process_names: null
-    max_events_per_class: null  # All events; --max-events-per-class N for a pilot.
+    max_events_per_class: null  # Legacy supervised cap before splitting; set in YAML for a pilot.
 
 data:
   view: FullReco

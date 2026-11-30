@@ -54,7 +54,8 @@ def launch(cluster, runner="classification", extra=(), device="cpu", **updates):
 
 @pytest.mark.parametrize("index,view", [("0", "FullReco"), ("1", "L1T")])
 def test_array_dispatch_and_literal_paths(cluster, index, view):
-    result = launch(cluster, extra=["--encoder-checkpoint", "outputs/enc/{view}/encoder.pt", "--num-workers", "2"],
+    result = launch(cluster, extra=["--encoder-checkpoint", "outputs/enc/{view}/encoder.pt", "--num-workers", "2",
+                                   "--max-train-events-downstream", "5"],
                     SLURM_ARRAY_TASK_ID=index)
     assert result.returncode == 0, result.stderr
     _, output, env, _ = cluster
@@ -63,6 +64,7 @@ def test_array_dispatch_and_literal_paths(cluster, index, view):
     assert args[args.index("--view") + 1] == view
     assert args[args.index("--output-dir") + 1] == str(output / view.lower())
     assert args[args.index("--encoder-checkpoint") + 1] == f"outputs/enc/{view.lower()}/encoder.pt"
+    assert args[args.index("--max-train-events-downstream") + 1] == "5"
     assert saved["omp"] == "1"
     assert "exit_code=0" in (output / view.lower() / f"slurm/123_{index}/run.txt").read_text()
 
@@ -147,11 +149,18 @@ def test_explicit_resume_and_failure_exit_preserved(cluster, runner, checkpoint)
     ([], {"FLOWYFORGE_RESUME": "1"}, "Missing resume checkpoint"),
     (["--output-dir", "collision"], {}, "managed option"),
     (["--stage", "evaluate"], {}, "Only train/inspect"),
+    (["--max-events-per-class", "10"], {}, "managed option"),
 ])
 def test_invalid_dispatch_never_starts_training(cluster, extra, env, expected):
     result = launch(cluster, extra=extra, **env)
     assert result.returncode != 0
     assert expected in result.stderr
+    assert not Path(cluster[2]["CAPTURE"]).exists()
+
+
+def test_pretraining_rejects_downstream_subsampling(cluster):
+    result = launch(cluster, "pretraining", ["--max-train-events-downstream", "5"])
+    assert result.returncode == 2 and "requires classification/downstream" in result.stderr
     assert not Path(cluster[2]["CAPTURE"]).exists()
 
 

@@ -29,6 +29,8 @@ from flowyforge.training.classification_run import (
 def load_pretraining_config(path, overrides=None):
     path = Path(path).expanduser().resolve()
     raw = load_yaml(path)
+    if "downstream" in raw or "max_train_events_downstream" in (overrides or {}):
+        raise ValueError("Downstream settings are not supported by pretraining; use the full training partition.")
     from flowyforge.analysis.pretraining_report import report_options
     reporting = report_options(raw.pop("reporting", {}))
     masking = {"probability": 0.15, "seed": 12345, "huber_delta": 1.0, "decoder_hidden_dim": 64,

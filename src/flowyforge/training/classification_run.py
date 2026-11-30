@@ -66,7 +66,8 @@ def _resolve_run_config(raw: Mapping[str, Any], path: Path,
     _known(raw, {"mode", "model_config", "output_dir", "seed", "sources", "data", "training", "partition_manifest", "evaluation", "downstream"}, "run")
     _known(overrides, {"mode", "processes", "data_root", "process_names", "max_events_per_class",
                        "view", "device", "epochs", "batch_size", "num_workers", "seed",
-                       "output_dir", "model_config", "partition_manifest", "downstream_mode", "encoder_checkpoint"}, "override")
+                       "output_dir", "model_config", "partition_manifest", "downstream_mode", "encoder_checkpoint",
+                       "max_train_events_downstream"}, "override")
     mode = overrides.get("mode", raw.get("mode", "small"))
     if mode not in {"small", "eos"}:
         raise ValueError("mode must be small or eos.")
@@ -74,7 +75,8 @@ def _resolve_run_config(raw: Mapping[str, Any], path: Path,
     _known(sources, {"small", "eos"}, "sources")
     source = dict(sources.get(mode, {}))
     _known(source, {"processes", "root", "process_names", "max_events_per_class"}, "source")
-    source.setdefault("max_events_per_class", 128 if mode == "small" else None)
+    partition_path = overrides.get("partition_manifest", raw.get("partition_manifest"))
+    source.setdefault("max_events_per_class", 128 if mode == "small" and partition_path is None else None)
     for key, destination in (("processes", "processes"), ("data_root", "root"),
                              ("process_names", "process_names"), ("max_events_per_class", "max_events_per_class")):
         if key in overrides:
@@ -139,7 +141,6 @@ def _resolve_run_config(raw: Mapping[str, Any], path: Path,
             raise ValueError(f"Invalid {key}: {value}")
     seed = overrides.get("seed", raw.get("seed", 42))
     _positive_integer(seed, "seed", 0)
-    partition_path = overrides.get("partition_manifest", raw.get("partition_manifest"))
     if partition_path is not None:
         if not isinstance(partition_path, (str, Path)) or not str(partition_path).strip():
             raise ValueError("partition_manifest must be a nonempty path or null.")
@@ -159,9 +160,10 @@ def _resolve_run_config(raw: Mapping[str, Any], path: Path,
         raise ValueError("Binary evaluation requires partition_manifest for stable event identities.")
     downstream = None
     if "downstream" in raw or any(k in overrides for k in ("downstream_mode", "encoder_checkpoint")):
-        downstream = {"mode": "scratch", "encoder_checkpoint": None, **raw.get("downstream", {})}
-        _known(downstream, {"mode", "encoder_checkpoint"}, "downstream")
-        for source_key, key in (("downstream_mode", "mode"), ("encoder_checkpoint", "encoder_checkpoint")):
+        downstream = {"mode": "scratch", "encoder_checkpoint": None, "max_train_events": None, **raw.get("downstream", {})}
+        _known(downstream, {"mode", "encoder_checkpoint", "max_train_events"}, "downstream")
+        for source_key, key in (("downstream_mode", "mode"), ("encoder_checkpoint", "encoder_checkpoint"),
+                                ("max_train_events_downstream", "max_train_events")):
             if source_key in overrides:
                 downstream[key] = overrides[source_key]
         if downstream["mode"] not in {"scratch", "linear_probe", "finetune"}:
@@ -176,6 +178,12 @@ def _resolve_run_config(raw: Mapping[str, Any], path: Path,
             downstream["encoder_checkpoint"] = str(Path(checkpoint).expanduser())
         if partition_path is None or signal is None:
             raise ValueError("Downstream benchmarking requires shared partition_manifest and evaluation.signal_process.")
+        limit = downstream["max_train_events"]
+        if limit is not None:
+            _positive_integer(limit, "downstream.max_train_events", 0)
+            downstream["max_train_events"] = limit or None
+    elif "max_train_events_downstream" in overrides:
+        raise ValueError("--max-train-events-downstream requires downstream scratch, linear_probe or finetune mode.")
     return {"mode": mode, "source": source, "model": model, "data": data, "training": training,
             **({"downstream": downstream} if downstream is not None else {}),
             "partition_manifest": partition_path, "evaluation": evaluation,
@@ -350,6 +358,8 @@ def _performance(history):
 def _training_protocol(config):
     """Comparable scientific settings; runtime placement/logging can differ."""
     return {"seed": config["seed"], "model": config["model"],
+            **({"max_train_events_downstream": config["downstream"]["max_train_events"]}
+               if config.get("downstream", {}).get("max_train_events") else {}),
             "data": {key: value for key, value in config["data"].items() if key != "view"},
             "training": {key: value for key, value in config["training"].items()
                          if key not in {"device", "cpu_threads", "log_every_batches"}},
@@ -430,6 +440,48 @@ def _init_worker(worker_id: int) -> None:
                         raise
 
 
+def _downstream_training_subset(manifest, config):
+    """Copy only train indices; the full binding and partitions stay authoritative.
+
+    Hash ranking is independent of file order, view, mode and requested N. Its
+    prefixes are nested. Only lightweight identities/indices are materialized.
+    """
+    if not config.get("downstream"):
+        return manifest, None
+    limit = config["downstream"].get("max_train_events")
+    if limit is not None:
+        _positive_integer(limit, "downstream.max_train_events", 0)
+        limit = limit or None
+    if manifest.get("version") != 2:
+        raise ValueError("Downstream training selection requires shared partitions.")
+    counts, selected_ids, processes = {}, [], []
+    for process in manifest["processes"]:
+        ids = [key for info in process["files"] for key in info["event_ids"]]
+        indices = process["split_indices"]["train"]
+        if limit is not None and limit < len(indices):
+            def rank(index):
+                payload = json.dumps([config["seed"], process["name"], ids[index]], separators=(",", ":"))
+                return hashlib.sha256(payload.encode()).digest(), ids[index]
+            indices = sorted(sorted(indices, key=rank)[:limit])
+        counts[process["name"]] = len(indices)
+        selected_ids.extend(ids[index] for index in indices)
+        processes.append({**process, "split_indices": {**process["split_indices"], "train": indices},
+                          "split_counts": {**process["split_counts"], "train": len(indices)}})
+    selection = {"requested_per_class": limit, "counts_per_class": counts, "seed": config["seed"],
+                 "algorithm": "sha256-seed-process-event-id-prefix-v1",
+                 "event_ids_sha256": hashlib.sha256(json.dumps(sorted(selected_ids), separators=(",", ":")).encode()).hexdigest()}
+    if limit is None:
+        return manifest, selection  # Preserve original scheduling and binding byte-for-byte.
+    return {**manifest, "processes": processes,
+            "split_counts": {**manifest["split_counts"], "train": sum(counts.values())}}, selection
+
+
+def _check_training_subset(stored, expected):
+    # Missing metadata is allowed only for old unlimited runs.
+    if stored != expected and not (stored is None and (expected is None or expected["requested_per_class"] is None)):
+        raise ValueError("Downstream training subset differs from the saved run/checkpoint.")
+
+
 def _loader(manifest: dict[str, Any], config: dict[str, Any], split: str,
             *, purpose: str = "downstream") -> DataLoader:
     dataset = StreamingDataset(manifest, split, shuffle_buffer=config["data"]["shuffle_buffer"],
@@ -444,14 +496,18 @@ def _loader(manifest: dict[str, Any], config: dict[str, Any], split: str,
 
 
 def _base_metrics(config: dict[str, Any], manifest: dict[str, Any], preflight: dict[str, Any],
-                  device: torch.device) -> dict[str, Any]:
+                  device: torch.device, *, training_selection=None) -> dict[str, Any]:
+    if training_selection is None and config.get("downstream"):
+        _, training_selection = _downstream_training_subset(manifest, config)
     return {
+        **({"downstream_training": training_selection} if training_selection is not None else {}),
         "config": config, "mode": config["mode"], "view": config["data"]["view"],
         "device": str(device), "seed": config["seed"], "label_map": manifest["label_map"],
         "checkpoint_selection": "minimum validation loss", "dataset_manifest_sha256": _manifest_digest(manifest),
         "partition_sha256": manifest.get("partition_sha256"),
         "expected_split_class_counts": {
-            split: {process["name"]: process["split_counts"][split] for process in manifest["processes"]}
+            split: (training_selection["counts_per_class"] if split == "train" and training_selection is not None else
+                    {process["name"]: process["split_counts"][split] for process in manifest["processes"]})
             for split in ("train", "validation", "test")
         },
         "preflight": preflight,
@@ -490,7 +546,13 @@ def _resume_protocol(config):
     protocol = copy.deepcopy(config)
     for key in ("config_path", "model_config_path", "output_dir"):
         protocol.pop(key, None)
-    protocol["training"].pop("epochs")
+    protocol["training"].pop("epochs", None)
+    # Old unlimited checkpoints have no max_train_events key. A bound manifest
+    # already certifies the original cap; it is not a downstream training option.
+    if protocol.get("downstream") and not protocol["downstream"].get("max_train_events"):
+        protocol["downstream"].pop("max_train_events", None)
+    if protocol.get("partition_manifest"):
+        protocol["source"].pop("max_events_per_class", None)
     return protocol
 
 
@@ -531,7 +593,7 @@ def _read_resume(resume, output, config):
     try:
         if saved["state_sha256"] != state_digest({k: v for k, v in saved.items() if k != "state_sha256"}):
             raise ValueError("Resume checkpoint integrity checksum mismatch.")
-        if saved["protocol"] != _resume_protocol(saved["config"]) or saved["protocol"] != _resume_protocol(config):
+        if _resume_protocol(saved["protocol"]) != _resume_protocol(saved["config"]) or _resume_protocol(saved["protocol"]) != _resume_protocol(config):
             raise ValueError("Incompatible resume configuration/protocol: only training.epochs may increase.")
         epoch, history, best = saved["epoch"], saved["history"], saved["best_checkpoint"]
         if (type(epoch) is not int or epoch < 1 or len(history) != epoch
@@ -661,10 +723,11 @@ def _validate_resume_binding(saved, manifest, source_hashes, output):
         required = {"config", "model_state_dict", "best_epoch", "best_validation_loss"}
         if required - current.keys():
             raise ValueError("Existing best checkpoint is incomplete; cannot silently overwrite it.")
+        _check_training_subset(current.get("downstream_training"), best.get("downstream_training"))
         if (current.get("format_version") != best["format_version"]
                 or current.get("initial_state_sha256") != best["initial_state_sha256"]
                 or current.get("dataset_manifest_sha256") != saved["dataset_manifest_sha256"]
-                or _resume_protocol(current["config"]) != saved["protocol"]
+                or _resume_protocol(current["config"]) != _resume_protocol(saved["protocol"])
                 or current.get("best_epoch", math.inf) > best["best_epoch"]):
             raise ValueError("Existing best checkpoint is incompatible with resume state.")
         weights, expected = current["model_state_dict"], best["model_state_dict"]
@@ -723,6 +786,7 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                                   validation_fraction=config["data"]["validation_fraction"],
                                   test_fraction=config["data"]["test_fraction"], **reader)
     _binary_settings(config, manifest)
+    training_manifest, training_selection = _downstream_training_subset(manifest, config)
     # Fast input metadata is already bound and checked; do not rehash all payloads
     # here or claim dummy content hashes. The exact partition/binding digests
     # still protect resume, and cross-policy checkpoint reuse remains forbidden.
@@ -731,12 +795,15 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                       for process in manifest["processes"] for f in process["files"]})
     if saved:
         _validate_resume_binding(saved, manifest, source_hashes, output)
+        _check_training_subset(saved["initial_metadata"].get("downstream_training"), training_selection)
         preflight = json.loads((output / "preflight.json").read_text())
     else:
         if inspect_only and config.get("downstream"):
             _downstream_metadata(_make_model(config, manifest["label_map"]), config, manifest)
         preflight = inspect_dataset(manifest, audit_events_per_class=config["data"]["audit_events_per_class"],
                                     **_reader_settings(config))
+    if training_selection is not None:
+        preflight = {**preflight, "downstream_training": training_selection}
     print(f"Classes: {manifest['label_map']}; device: {device}", flush=True)
     for warning in preflight.get("warnings", []):
         print(f"Preflight: {warning}", flush=True)
@@ -754,7 +821,8 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
         model = _make_model(config, manifest["label_map"], initialize_encoder=saved is None).to(device)
         optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                       lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
-        loaders = {name: _loader(manifest, config, name) for name in ("train", "validation")}
+        loaders = {name: _loader(training_manifest if name == "train" else manifest, config, name)
+                   for name in ("train", "validation")}
         if saved:
             _validate_restored_training(model, optimizer, saved, config, manifest, device, loaders)
             _archive_run(output)
@@ -777,7 +845,7 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
     diagnostics = copy.deepcopy(saved["diagnostics"]) if saved else {
         "scope": "all selected rows once: first train epoch, final validation and test"}
     first_train = copy.deepcopy(saved["first_train"]) if saved else None
-    metrics = _base_metrics(config, manifest, preflight, device)
+    metrics = _base_metrics(config, manifest, preflight, device, training_selection=training_selection)
     if saved:
         metrics.update(copy.deepcopy(saved["initial_metadata"]))
     else:
@@ -795,12 +863,14 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
         metrics["training_run"] = _training_run(saved, resume_source, start, epoch, config, runtime)
         best_payload.update(config=copy.deepcopy(config), training_protocol=_training_protocol(config),
                             training_run=metrics["training_run"])
+        if training_selection is not None:
+            best_payload["downstream_training"] = training_selection
         last = {"kind": "flowyforge.classification_resume", "version": 1, "epoch": epoch,
                 "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
                 "optimizer_parameters": [n for n, p in model.named_parameters() if p.requires_grad],
                 "best_checkpoint": best_payload, "best_epoch": best_epoch, "best_loss": best_loss,
                 "history": history, "first_train": first_train, "diagnostics": diagnostics,
-                "initial_metadata": {k: metrics[k] for k in ("initialization", "initial_state_sha256", "downstream", "input_contract") if k in metrics},
+                "initial_metadata": {k: metrics[k] for k in ("initialization", "initial_state_sha256", "downstream", "input_contract", "downstream_training") if k in metrics},
                 "config": config, "protocol": _resume_protocol(config), "input_contract": _classification_contract(config),
                 "dataset_manifest_sha256": _manifest_digest(manifest), "partition_sha256": manifest.get("partition_sha256"),
                 "source_sha256": source_hashes, "rng": _rng_state(device, loaders),
@@ -835,7 +905,7 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                 metrics["downstream"]["selected_encoder_sha256"] = _initial_state_digest(model.encoder)
                 metrics["downstream"]["selected_head_sha256"] = _initial_state_digest(model.head)
             best_payload = {"format_version": 2 if config.get("downstream") else 1,
-                        **{key: copy.deepcopy(metrics[key]) for key in ("downstream", "input_contract") if key in metrics},
+                        **{key: copy.deepcopy(metrics[key]) for key in ("downstream", "input_contract", "downstream_training") if key in metrics},
                         "best_validation_loss": best_loss,
                         "model_state_dict": {key: value.detach().cpu().clone() for key, value in model.state_dict().items()},
                         "config": copy.deepcopy(config), "label_map": manifest["label_map"], "best_epoch": best_epoch,
@@ -903,6 +973,7 @@ def evaluate_run(checkpoint_path: str | Path, *, output_dir: str | Path,
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     preflight = json.loads((checkpoint_path.parent / "preflight.json").read_text(encoding="utf-8"))
     metrics = _base_metrics(config, manifest, preflight, resolved_device)
+    _check_training_subset(checkpoint.get("downstream_training"), metrics.get("downstream_training"))
     metrics.update({key: checkpoint.get(key) for key in ("initialization", "initial_state_sha256", "training_protocol")})
     metrics.update({key: checkpoint[key] for key in ("downstream", "input_contract", "best_validation_loss", "training_run") if key in checkpoint})
     metrics["checkpoint_sha256"] = sha256_file(checkpoint_path)

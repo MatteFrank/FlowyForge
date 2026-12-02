@@ -64,7 +64,7 @@ esac
 # directory, NOT dirname "$0", to locate the checkout and relative data paths.
 cd "${FLOWYFORGE_REPO:-$SLURM_SUBMIT_DIR}"
 [[ -f scripts/run_classification.py ]] || { echo "Submit from the FlowyForge root." >&2; exit 2; }
-output="$output_root/$view_dir"
+output="${output_root}/${view_dir}"
 job_tag="${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID:-0}"
 mkdir -p "$output/slurm/$job_tag"
 job_log="$output/slurm/$job_tag/run.txt"

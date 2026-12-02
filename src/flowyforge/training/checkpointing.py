@@ -8,13 +8,16 @@ import numpy as np
 import torch
 
 
-def _rng_state(device, loaders):
+def _rng_state(device, loaders, *, local_cuda_only=False):
     numpy_state = np.random.get_state()
     state = {"torch": torch.get_rng_state(), "python": random.getstate(),
              "numpy": [numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:]],
              "loaders": {name: loader.generator.get_state() for name, loader in loaders.items()}}
     if device.type == "cuda":
-        state["cuda"] = torch.cuda.get_rng_state_all()
+        if local_cuda_only:
+            state["cuda_local"] = torch.cuda.get_rng_state(device)
+        else:
+            state["cuda"] = torch.cuda.get_rng_state_all()
     if device.type == "mps":
         state["mps"] = torch.mps.get_rng_state()
     return state
@@ -27,7 +30,9 @@ def _restore_rng(state, device, loaders):
     np.random.set_state((ns[0], np.array(ns[1], dtype=np.uint32), *ns[2:]))
     for name, loader in loaders.items():
         loader.generator.set_state(state["loaders"][name])
-    if device.type == "cuda" and "cuda" in state:
+    if device.type == "cuda" and "cuda_local" in state:
+        torch.cuda.set_rng_state(state["cuda_local"], device)
+    elif device.type == "cuda" and "cuda" in state:
         torch.cuda.set_rng_state_all(state["cuda"])
     if device.type == "mps" and "mps" in state:
         torch.mps.set_rng_state(state["mps"])

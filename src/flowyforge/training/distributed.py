@@ -1,10 +1,11 @@
-"""Optional torchrun process management; no DDP model or optimization loop.
+"""Optional torchrun process management and small collective helpers.
 
 Initialize in the parent trainer only, never in DataLoader workers. The returned
 context owns its process group; use it as a context manager for cleanup on error.
 """
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 import math
@@ -18,13 +19,17 @@ def distributed_options(options=None):
     """Validate the pretraining-only YAML section without changing shared config."""
     if options is None:
         options = {}
-    if not isinstance(options, Mapping) or set(options) - {"enabled", "backend"}:
-        raise ValueError("distributed accepts only enabled (bool) and backend (auto, gloo, nccl).")
+    if not isinstance(options, Mapping) or set(options) - {"enabled", "backend", "max_discard_fraction"}:
+        raise ValueError("distributed accepts only enabled, backend and max_discard_fraction.")
     result = {"enabled": False, "backend": "auto", **options}
     if type(result["enabled"]) is not bool:
         raise ValueError("distributed.enabled must be a boolean.")
     if result["backend"] not in ("auto", "gloo", "nccl"):
         raise ValueError("distributed.backend must be auto, gloo or nccl.")
+    if result["enabled"] or "max_discard_fraction" in result:
+        fraction = result.setdefault("max_discard_fraction", 0.1)
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(fraction) or not 0 <= fraction < 1:
+            raise ValueError("distributed.max_discard_fraction must be finite in [0, 1).")
     return result
 
 
@@ -49,16 +54,6 @@ def _check_disabled(options, world_size):
         raise ValueError("torchrun WORLD_SIZE > 1 requires distributed.enabled: true; independent trainers are unsafe.")
     if dist.is_available() and dist.is_initialized():
         raise RuntimeError("An existing process group is active; refusing to adopt or replace it.")
-
-
-def require_single_process_pretraining(config):
-    """Guard CLI and direct calls BEFORE output writes, CUDA work or data reads."""
-    options = distributed_options(config.get("distributed"))
-    _, _, world_size = launcher_environment()
-    _check_disabled(options, world_size)
-    if options["enabled"]:
-        raise RuntimeError("Distributed pretraining/inspection is not implemented yet (Step 2 DDP optimization loop). "
-                           "Use distributed.enabled: false with one process; runtime/sharding utilities can be tested separately.")
 
 
 @dataclass
@@ -141,3 +136,60 @@ def initialize_distributed(options=None, *, device="cpu", timeout_seconds=120):
         raise
     runtime.device, runtime.backend, runtime._owns_group = device, backend, True
     return runtime
+
+
+def gather(runtime, value):
+    """Gather small metadata only; never events, model weights or predictions."""
+    if runtime is None:
+        return [value]
+    result = [None] * runtime.world_size
+    dist.all_gather_object(result, value)
+    return result
+
+
+@contextmanager
+def collective_phase(runtime, label):
+    """Propagate local preparation/IO failures before entering the next collective.
+
+    Use only around local work: a rank must not skip a collective inside the body.
+    Failures inside DDP/collectives are bounded by the process-group timeout.
+    """
+    if runtime is None:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = f"rank {runtime.rank}: {type(exc).__name__}: {exc}"
+    errors = [item for item in gather(runtime, error) if item]
+    if errors:
+        raise RuntimeError(f"Distributed {label} failed: " + "; ".join(errors))
+
+
+def reduce_statistics(runtime, task, statistics):
+    """Sum detached feature numerators/counts in a common deterministic order."""
+    if runtime is None:
+        return statistics
+    keys = [task.key(name, feature) for name, features in task.targets.items() for feature in features]
+    values = torch.tensor([statistics.get(key, (0., 0)) for key in keys],
+                          dtype=torch.float64, device=runtime.device)
+    dist.all_reduce(values)
+    return {key: (total, int(count)) for key, (total, count) in zip(keys, values.cpu().tolist()) if count}
+
+
+def synchronized_batches(loader, runtime, counts):
+    """Stop at the shortest stream, drain/count tails without duplication or padding."""
+    iterator = iter(loader)
+    while True:
+        with collective_phase(runtime, "loading training batch"):
+            batch = next(iterator, None)
+        available = gather(runtime, batch is not None)
+        if not all(available):
+            with collective_phase(runtime, "counting discarded training tail"):
+                while batch is not None:
+                    counts["discarded_events"] += batch.metadata["batch_size"]
+                    counts["discarded_batches"] += 1
+                    batch = next(iterator, None)
+            return
+        yield batch

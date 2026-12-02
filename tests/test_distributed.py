@@ -49,7 +49,7 @@ def test_disabled_runtime_is_noop_and_multiple_trainers_are_rejected(monkeypatch
     set_device.assert_not_called()
 
 
-@pytest.mark.parametrize("options", [[], {"enabled": "true"}, {"enabled": 1}, {"backend": "mpi"}, {"typo": False}])
+@pytest.mark.parametrize("options", [[], {"enabled": "true"}, {"enabled": 1}, {"backend": "mpi"}, {"typo": False}, {"max_discard_fraction": 1}, {"max_discard_fraction": -1}])
 def test_invalid_options(options):
     with pytest.raises(ValueError, match="distributed"):
         runtime.distributed_options(options)
@@ -186,7 +186,7 @@ def test_pretraining_config_guard_and_old_resume_protocol(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="Unknown run settings"):
         load_run_config(path)  # No distributed options in the classification resolver.
     for inspect in (False, True):
-        with pytest.raises(RuntimeError, match="Step 2"):
+        with pytest.raises(ValueError, match="launcher"):
             run_pretraining(configured, inspect_only=inspect)
     init = Mock()
     monkeypatch.setattr(runtime.dist, "init_process_group", init)
@@ -199,8 +199,9 @@ def test_pretraining_config_guard_and_old_resume_protocol(tmp_path, monkeypatch)
         raw["distributed"]["enabled"] = enabled
         path.write_text(yaml.safe_dump(raw))
         result = subprocess.run([sys.executable, str(repo / "scripts/run_pretraining.py"), "--config", str(path)],
-                                capture_output=True, text=True, timeout=30)
-        assert result.returncode == 1 and ("Step 2" if enabled else "requires distributed.enabled") in result.stderr
+                                capture_output=True, text=True, timeout=30,
+                                env={k: v for k, v in os.environ.items() if not enabled or k not in {"RANK", "LOCAL_RANK", "WORLD_SIZE"}})
+        assert result.returncode == 1 and ("launcher" if enabled else "requires distributed.enabled") in result.stderr
     assert not Path(config["output_dir"]).exists()
 
 
@@ -220,3 +221,177 @@ def test_sharding_preserves_validation_masks(tmp_path):
         for event in StreamingDataset(binding, "validation", rank=rank, world_size=4):
             prepared = task.prepare_batch(collate_event_batches([event]), validation=True, epoch=99)
             assert all(torch.equal(mask, original[event.metadata["event_id"]][name]) for name, mask in prepared.masks.items())
+
+
+def _ddp_science_worker(config_path):
+    """One short subprocess probe exercises real collectives without pytest workers."""
+    from torch.nn.parallel import DistributedDataParallel
+    from flowyforge.training import pretraining_run as run
+    from flowyforge.training.checkpointing import state_digest
+    from flowyforge.data_plugins.collide_v2.object_dataset import collate_event_batches
+    from flowyforge.task_plugins.masked_modeling import MaskedModelingTask
+    from test_masked_pretraining import event, model, FEATURES
+
+    torch.set_num_threads(1)
+    with runtime.initialize_distributed({"enabled": True}, timeout_seconds=30) as ctx:
+        task = MaskedModelingTask(FEATURES, probability=1, collection_weights={"PUPPIPart": 2},
+                                 feature_weights={"JetPuppiAK4/log1p_Mass": 3})
+        torch.manual_seed(123)
+        network = model()
+        for module in network.modules():
+            if isinstance(module, torch.nn.Dropout):
+                module.p = 0
+            if isinstance(module, torch.nn.MultiheadAttention):
+                module.dropout = 0
+        reference = copy.deepcopy(network)
+        wrapped = DistributedDataParallel(network, find_unused_parameters=True, broadcast_buffers=False)
+        opt = torch.optim.AdamW(network.parameters(), lr=.001, weight_decay=.1, eps=1e-6)
+        refopt = torch.optim.AdamW(reference.parameters(), lr=.001, weight_decay=.1, eps=1e-6)
+        # Includes unequal feature counts, a rank with no targets, globally inactive
+        # decoders (after AdamW has momentum), and a globally empty step.
+        cases = [(event(0, 3), event(1, 1)), (event(2, 0), event(3, 2)),
+                 (event(4, 2), event(5, 1)), (event(6, 0), event(7, 0))]
+        for index, pair in enumerate(cases):
+            if index == 2:
+                for item in pair:
+                    item.objects["JetPuppiAK4"].feature_valid.fill_(False)
+            result = run._epoch(wrapped, [collate_event_batches([pair[ctx.rank]])], task, ctx.device,
+                                epoch=1, baseline=None, optimizer=opt, runtime=ctx)
+            expected = run._epoch(reference, [collate_event_batches(list(pair))], task, ctx.device,
+                                  epoch=1, baseline=None, optimizer=refopt)
+            assert result["loss"] == pytest.approx(expected["loss"], rel=2e-6), (index, result["loss"], expected["loss"])
+            assert result["features"].keys() == expected["features"].keys()
+            for key, stats in expected["features"].items():
+                assert result["features"][key]["masked_count"] == stats["masked_count"]
+            for actual, wanted in zip(network.parameters(), reference.parameters()):
+                if wanted.grad is not None:
+                    torch.testing.assert_close(actual.grad, wanted.grad, rtol=2e-4, atol=2e-7)
+            for key, value in network.state_dict().items():
+                torch.testing.assert_close(value, reference.state_dict()[key], rtol=2e-4, atol=2e-6)
+            assert len(set(runtime.gather(ctx, state_digest(network.state_dict())))) == 1
+            assert result["optimizer_steps"] == (0 if index == 3 else 1)
+        local = [collate_event_batches([event(10 + ctx.rank)])] * (ctx.rank + 1)
+        result = run._epoch(wrapped, local, task, ctx.device, epoch=2, baseline=None,
+                            optimizer=opt, runtime=ctx, max_discard_fraction=.4)
+        assert result["discarded_events"] == result["discarded_batches"] == 1
+        assert result["num_events"] == 2 and result["optimizer_steps"] == 1
+        with pytest.raises(ValueError, match="imbalance"):
+            run._epoch(wrapped, local, task, ctx.device, epoch=3, baseline=None,
+                       optimizer=opt, runtime=ctx, max_discard_fraction=.1)
+        baseline = run.fit_training_constant(local, task, ctx)
+        validation = run._epoch(network, local, task, ctx.device, epoch=3, baseline=baseline, runtime=ctx)
+        all_batches = [collate_event_batches([event(10)])] + [collate_event_batches([event(11)])] * 2
+        expected = run._epoch(reference, all_batches, task, ctx.device, epoch=3, baseline=baseline)
+        assert validation["num_events"] == 3
+        assert validation["training_constant"] == expected["training_constant"]
+
+        config = run.load_pretraining_config(config_path)
+        config["distributed"] = {"enabled": True, "backend": "gloo", "max_discard_fraction": .4}
+        config["training"].update(epochs=2, batch_size=4)
+        rank = runtime.launcher_environment()[0]
+        # Audit every artifact path and reader split; diagnostics are tested separately.
+        for name in ("_save_checkpoint", "_write_json", "export_encoder"):
+            original = getattr(run, name)
+            def writer(*args, _original=original, **kwargs):
+                assert rank == 0, "Nonzero rank wrote run artifacts"
+                return _original(*args, **kwargs)
+            setattr(run, name, writer)
+        original_loader = run._loader
+        def loader(manifest, cfg, split, **kwargs):
+            assert split in ("train", "validation")
+            return original_loader(manifest, cfg, split, **kwargs)
+        run._loader = loader
+        def report(cfg):
+            assert rank == 0
+            from flowyforge.analysis.pretraining_report import selected_model_state
+            state = torch.load(Path(cfg["output_dir"]) / "checkpoint.pt", weights_only=True)
+            selected_model_state(state)  # Existing v1 report reader accepts DDP output.
+        run._report = report
+        root = Path(config["output_dir"]).parent
+        config["output_dir"] = str(root / "continuous")
+        uninterrupted = run._run_pretraining(config, runtime=ctx)
+        # All ranks finished writing before return; report is rank zero only.
+        full = torch.load(root / "continuous/checkpoint.pt", weights_only=True)
+        config["output_dir"] = str(root / "interrupted")
+        original_prepare = MaskedModelingTask.prepare_batch
+        def interrupted(self, batch, **kwargs):
+            if rank == 1 and kwargs.get("epoch") == 2 and not kwargs.get("validation", False):
+                raise RuntimeError("simulated epoch interruption")
+            return original_prepare(self, batch, **kwargs)
+        MaskedModelingTask.prepare_batch = interrupted
+        with pytest.raises(RuntimeError, match="simulated epoch interruption"):
+            run._run_pretraining(config, runtime=ctx)
+        MaskedModelingTask.prepare_batch = original_prepare
+        checkpoint_path = root / "interrupted/checkpoint.pt"
+        saved = torch.load(checkpoint_path, weights_only=True)
+        assert saved["epoch"] == 1 and saved["version"] == 1 and len(saved["rng_by_rank"]) == 2
+        for setting in ("world", "batch"):
+            bad = copy.deepcopy(config)
+            if setting == "world":
+                # Modify an in-memory load, never race writes to the shared checkpoint.
+                original_load = torch.load
+                def changed(*args, **kwargs):
+                    state = original_load(*args, **kwargs)
+                    state["distributed"]["world_size"] = 4
+                    return state
+                torch.load = changed
+            else:
+                bad["training"]["batch_size"] = 2
+            with pytest.raises(RuntimeError, match="Incompatible"):
+                run._run_pretraining(bad, resume=checkpoint_path, runtime=ctx)
+            if setting == "world":
+                torch.load = original_load
+        resumed = run._run_pretraining(config, resume=checkpoint_path, runtime=ctx)
+        final = torch.load(checkpoint_path, weights_only=True)
+        assert resumed["history"] == uninterrupted["history"]
+        for key in ("model_state_dict", "optimizer_state_dict", "best_model_state_dict", "rng_by_rank"):
+            assert state_digest(final[key]) == state_digest(full[key]), key
+        assert final["best_epoch"] == full["best_epoch"]
+        assert final["history"][-1]["validation"]["num_events"] == 8
+        assert final["constant_baseline"]["features"]["PUPPIPart/log1p_PT"]["count"] == 72
+        assert resumed["test_used"] is False
+        if rank == 0:
+            run._report(config)
+        Path(root, f"ddp_success_{rank}.txt").write_text("passed")
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo unavailable")
+def test_distributed_masked_updates_metrics_tails_and_interrupted_resume(tmp_path):
+    config_path, _ = make_run_config(tmp_path)
+    script = tmp_path / "science_probe.py"
+    script.write_text("import sys\nsys.path.insert(0, " + repr(str(Path(__file__).parent)) + ")\n"
+                      "from test_distributed import _ddp_science_worker\n_ddp_science_worker(sys.argv[1])\n")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    result = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+        "--master-addr=127.0.0.1", f"--master-port={port}", "--nproc-per-node=2", str(script), str(config_path)],
+        capture_output=True, text=True, timeout=120, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all((tmp_path / f"ddp_success_{rank}.txt").exists() for rank in range(2))
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo unavailable")
+def test_distributed_cli_single_report_and_statistics(tmp_path):
+    path, _ = make_run_config(tmp_path)
+    config = yaml.safe_load(path.read_text())
+    config["distributed"] = {"enabled": True, "max_discard_fraction": .4}
+    config["training"]["batch_size"] = 4
+    config["reporting"] = {"max_events": 4, "bins": 3, "min_bin_count": 2}
+    path.write_text(yaml.safe_dump(config))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    result = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nnodes=1",
+        "--master-addr=127.0.0.1", f"--master-port={port}", "--nproc-per-node=2",
+        str(Path(__file__).resolve().parents[1] / "scripts/run_pretraining.py"), "--config", str(path)],
+        capture_output=True, text=True, timeout=60, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("Pretraining diagnostics:") == 1
+    assert result.stdout.count("Best epoch:") == 1
+    output = Path(config["output_dir"])
+    assert (output / "computation_stats.md").read_text().count("## Invocation ") == 1
+    report = json.loads((output / "pretraining_report/report.json").read_text())
+    assert report["inference"]["status"] == "ok"
+    assert report["inference"]["epoch"] == 1
+    assert torch.load(output / "checkpoint.pt", weights_only=True)["distributed"]["world_size"] == 2

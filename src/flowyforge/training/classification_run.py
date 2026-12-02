@@ -483,9 +483,9 @@ def _check_training_subset(stored, expected):
 
 
 def _loader(manifest: dict[str, Any], config: dict[str, Any], split: str,
-            *, purpose: str = "downstream") -> DataLoader:
+            *, purpose: str = "downstream", rank: int = 0, world_size: int = 1) -> DataLoader:
     dataset = StreamingDataset(manifest, split, shuffle_buffer=config["data"]["shuffle_buffer"],
-                               purpose=purpose, **_reader_settings(config))
+                               purpose=purpose, rank=rank, world_size=world_size, **_reader_settings(config))
     workers = config["training"]["num_workers"]
     # Spawn avoids inheriting a CUDA context. Each epoch gets the updated epoch
     # seed; worker sharding belongs to the iterable dataset, not a sampler.

@@ -42,16 +42,12 @@ def main():
                 processes[name] = path
             overrides["processes"] = processes
         config = load_pretraining_config(args.config, overrides)
-        from flowyforge.training.distributed import require_single_process_pretraining
-        require_single_process_pretraining(config)  # Before timing hooks touch CUDA or outputs.
+        from flowyforge.training.distributed import launcher_environment
         output = Path(config["output_dir"])
-        from flowyforge.training.classification_run import resolve_device
-        from flowyforge.training.run_statistics import computation_statistics
-
-        with computation_statistics(output, stage=args.stage, resume=args.resume,
-                device=resolve_device(config["training"]["device"] if args.stage == "train" else "cpu"),
-                num_workers=config["training"]["num_workers"]):
-            result = run_pretraining(config, inspect_only=args.stage == "inspect", resume=args.resume)
+        result = run_pretraining(config, inspect_only=args.stage == "inspect", resume=args.resume,
+                                record_statistics=True)
+        if launcher_environment()[0] != 0:
+            return 0
         if args.stage == "inspect":
             print(f"Preflight: {output / 'preflight.json'}; test excluded.")
         else:

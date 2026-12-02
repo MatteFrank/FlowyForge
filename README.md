@@ -1116,75 +1116,136 @@ estimatore costante possibile per una Huber. Un piccolo smoke può restare peggi
 della costante: non è un risultato scientifico di transfer. Non viene valutato
 il test downstream e non viene generato un report ROC per questo task.
 
-### Infrastruttura DDP opzionale: solo runtime e sharding (passo 1)
+### Masked pretraining DDP opzionale
 
-Il solo YAML di pretraining accetta una sezione top-level opzionale:
+Il solo YAML di pretraining accetta questa sezione top-level. Ometterla mantiene
+il training single-process e la compatibilità con i checkpoint precedenti:
 
 ```yaml
 distributed:
   enabled: false
-  backend: auto
+  backend: auto                 # CPU: Gloo; CUDA: NCCL
+  max_discard_fraction: 0.10     # frazione massima di eventi train scartati per epoca
 ```
 
-Ometterla equivale al default disabilitato. Il resolver della classificazione
-non cambia e i checkpoint single-process precedenti restano riutilizzabili.
-**Il loop di ottimizzazione DDP non è ancora implementato**: `enabled: true`
-viene rifiutato da `run_pretraining` sia per train sia per inspect, prima di
-leggere dati, scrivere output o inizializzare gruppi. Anche `torchrun` con
-`WORLD_SIZE > 1` e DDP disabilitato fallisce esplicitamente, evitando trainer
-indipendenti sulla stessa directory. I normali comandi single-process restano
-quelli descritti sopra; `run.sbatch` continua a lanciare esperimenti indipendenti.
+Per abilitare DDP, impostare `enabled: true` nel proprio YAML di pretraining,
+mantenendo sorgente, manifest delle partizioni, vista e impostazioni scientifiche.
+`training.batch_size` e `training.num_workers` sono **per rank**. Il batch globale
+è la somma dei batch locali; non vengono aggiunti eventi per completarlo.
+`training.cpu_threads` è anch'esso per processo: dimensionare l'allocazione CPU
+considerando rank e worker. Tutti i rank devono vedere gli stessi dati e output.
 
-Per il successivo passo è disponibile `flowyforge.training.distributed`:
-
-- `launcher_environment()` verifica e restituisce `(rank, local_rank, world_size)`
-  da `RANK`, `LOCAL_RANK`, `WORLD_SIZE`; senza launcher restituisce `(0, 0, 1)`.
-- `initialize_distributed(options, device="cpu", timeout_seconds=120)` inizializza
-  solo se abilitato, tramite `env://`, con `MASTER_ADDR` e `MASTER_PORT` validi.
-  `auto` seleziona Gloo su CPU o NCCL su CUDA. La CUDA locale viene scelta con
-  `LOCAL_RANK`, senza modificare `CUDA_VISIBLE_DEVICES`; un indice esplicito
-  incompatibile viene rifiutato. MPS e combinazioni backend/device diverse non
-  sono supportati dal runtime distribuito.
-- Il contesto espone `rank`, `local_rank`, `world_size`, `device`, `backend`,
-  `is_main`, `barrier()` e `close()`. Usarlo con `with` assicura la distruzione del
-  gruppo anche in caso di eccezione. Non adotta gruppi già inizializzati; non va
-  inizializzato nei worker del DataLoader. Da disabilitato non crea alcun gruppo.
-
-Queste convenzioni seguono le API native
-[PyTorch distributed](https://docs.pytorch.org/docs/2.7/distributed.html).
-Il runtime è testabile separatamente; non collega ancora DDP al modello.
-
-`StreamingDataset(..., rank=0, world_size=1)` conserva esattamente il percorso
-precedente, compresi task per row group e seed di shuffle. Con più rank, per
-ogni processo fisico di M righe il rank r possiede l'intervallo
-`[floor(M*r/W), floor(M*(r+1)/W))`, ulteriormente diviso fra i suoi worker.
-Si leggono solo i row group sovrapposti all'intervallo e si intersecano le righe
-con lo split già assegnato **prima** di convertirle in oggetti. Soltanto i row
-group attraversati da un confine possono essere letti da più consumatori; anche
-un singolo row group può quindi alimentare più rank senza duplicare eventi.
-L'appartenenza al rank non cambia con epoca o numero dei worker. ID, provenienza,
-feature, maschere basate sugli ID e manifest originali restano invariati.
-
-Non vengono aggiunti né scartati eventi: ogni split è coperto una volta sola.
-I conteggi selezionati e i batch possono essere diversi fra rank, anche vuoti;
-questa API **non garantisce lo stesso numero di passi optimizer**. Equalizzazione
-dei passi, aggregazione delle loss/metriche, scritture rank-zero, checkpoint e
-resume distribuiti sono rinviati al passo 2. Non usare ancora il reader sharded
-in un loop DDP senza gestire queste condizioni. Il DataLoader conserva le sue
-opzioni: `drop_last=True` può scartare code locali; i test usano `False`.
-
-Verifiche ripetibili su CPU, Parquet sintetici e processi locali:
+Esempi su un nodo con due GPU allocate (configurazione con DDP abilitato):
 
 ```bash
-python3 -m pytest tests/test_distributed.py tests/test_streaming_collide.py -q
-python3 -m pytest tests/ -q
+python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml \
+  --stage inspect --device cuda --view FullReco --output-dir outputs/pretraining_ddp_fullreco
+
+python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml \
+  --stage train --device cuda --view FullReco --output-dir outputs/pretraining_ddp_fullreco
+
+python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  scripts/run_pretraining.py --config configs/runs/collide_pretraining.yaml \
+  --stage train --device cuda --view FullReco --output-dir outputs/pretraining_ddp_fullreco \
+  --resume outputs/pretraining_ddp_fullreco/checkpoint.pt --epochs 20
 ```
 
-Verifica del 2 dicembre 2026: **262 test passati** con `python3 -m pytest tests/ -q`
-in 232,07 s, inclusi due processi Gloo reali su CPU e sharding con 1/2/4 rank.
-Assegnazione CUDA/NCCL verificata con mock, senza training GPU o job sul cluster.
-Restano warning di deprecazione Matplotlib/Pillow. I due casi FullReco/L1T del
-test CLI legacy usano ora il cap YAML supportato, conservando tutte le assertion.
+Per L1T usare `--view L1T` e una directory distinta, ad esempio
+`outputs/pretraining_ddp_l1t`. Per CPU sostituire `--device cuda` con `--device cpu`.
+Se il rendezvous locale dipende da un hostname non risolvibile, sostituire
+`--standalone` con `--nnodes=1 --master-addr=127.0.0.1 --master-port=29500`,
+scegliendo una porta libera. Su Slurm eseguire un launcher torchrun per nodo,
+con le GPU già allocate; `scripts/slurm/run.sbatch` mantiene la propria gestione
+di esperimenti indipendenti e **non abilita automaticamente DDP**.
+
+Il runtime controlla `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR` e
+`MASTER_PORT`; seleziona la GPU tramite `LOCAL_RANK`, senza cambiare
+`CUDA_VISIBLE_DEVICES`. Un lancio multiprocesso con DDP disabilitato fallisce,
+invece di creare trainer indipendenti sulla stessa directory. MPS distribuito
+non è supportato. Le operazioni collettive hanno timeout di 120 secondi:
+un errore locale di preparazione/lettura viene propagato ai peer; la perdita
+di un processo richiede il rilancio del job, non un recupero elastico.
+
+**Sharding e code.** `StreamingDataset` conserva il percorso single-process.
+Con W rank, per ogni processo fisico di M righe il rank r possiede
+`[floor(M*r/W), floor(M*(r+1)/W))`, suddiviso ulteriormente fra i worker.
+Si leggono i row group sovrapposti e si intersecano le righe con lo split prima
+della conversione in oggetti. ID, provenienza, feature e manifest restano invariati;
+la selezione dei target resta deterministica per ID ed epoca.
+
+Il training procede soltanto quando **ogni rank ha un batch**. Al primo stream
+esaurito tutti si fermano: le code vengono lette solo per contarle, senza forward,
+loss o aggiornamenti. Nessun evento viene duplicato. `discarded_events`,
+`discarded_batches`, `discard_fraction` e `per_rank` sono registrati nella history.
+Se la frazione globale scartata supera `max_discard_fraction` (default 10%),
+l'epoca fallisce e non viene salvata: ridurre batch size/worker/rank o rivedere
+esplicitamente la tolleranza. Le code non sono un campione uniforme e possono
+alterare la composizione dei dati effettivamente allenati; controllare i conteggi
+prima di interpretare un risultato. La validation e la stima della costante
+usano tutti gli eventi dei rispettivi split, senza questa policy di scarto.
+
+**Semantica numerica.** Per ogni feature f si sommano globalmente i target
+mascherati validi N_f. Ogni rank costruisce il proprio contributo differenziabile
+come `W * somma_Huber_locale_f / N_f`; si applicano poi gli stessi pesi e le stesse
+medie per feature e collection del task originale. La media automatica dei
+gradienti DDP restituisce quindi il gradiente della loss sul batch globale,
+anche con conteggi locali differenti. Un rank senza target partecipa al backward
+con contributo zero; se nessun rank ha target, tutti saltano il passo. I decoder
+senza target globali non ricevono aggiornamenti AdamW, nemmeno weight decay.
+Questa scelta segue la semantica di
+[PyTorch DistributedDataParallel](https://docs.pytorch.org/docs/2.7/generated/torch.nn.parallel.DistributedDataParallel.html).
+
+Le metriche train/validation vengono ricostruite da somme Huber e conteggi globali,
+mai da medie non pesate delle loss locali. I conteggi eventi, batch, eventi vuoti
+e batch saltati sono somme fra rank; `optimizer_steps` conta gli aggiornamenti
+sincronizzati, non la loro molteplicità fra rank. `batches_without_targets` include
+i batch locali senza target che hanno comunque partecipato a un passo globale.
+La validation usa il modello senza wrapper e aggrega solo alla fine, così sono
+ammesse lunghezze locali diverse. Il test downstream non viene mai iterato.
+
+**Output e resume.** Solo rank zero scrive checkpoint, encoder, JSON/YAML,
+statistiche temporali e report. Le statistiche computazionali descrivono il
+processo rank zero, non il consumo CPU/GPU sommato dell'intero job. Il report
+finale viene generato dopo aver chiuso il gruppo e usa la validation completa.
+`checkpoint.pt` mantiene versione 1 e pesi senza prefisso `module.`; aggiunge
+`distributed` e `rng_by_rank` (Python, NumPy, Torch, GPU locale e generatori dei
+loader). `encoder.pt` mantiene il contratto di trasferimento esistente.
+
+La ripresa avviene dall'ultima epoca completata; un'interruzione durante un'epoca
+richiede di rieseguirla. `--epochs` resta il totale desiderato. World size,
+backend/device, batch size, worker, dati, partizioni, masking e protocollo devono
+restare invariati; è consentito estendere le epoche e cambiare le opzioni del report.
+Non è consentito convertire un checkpoint single-process in un resume DDP o
+viceversa. I worker vengono ricreati per epoca e lo shuffle usa epoca/rank/worker;
+si ripristinano i generatori dei loader. La riproducibilità è verificata al confine
+d'epoca su CPU/Gloo; non si promette identità bit a bit cambiando hardware,
+versione PyTorch o kernel CUDA. La baseline single-process resta invariata.
+
+Test mirati, senza pilot scientifici o dataset reali:
+
+```bash
+python3 -m pytest tests/test_distributed.py -q
+python3 -m pytest tests/test_masked_pretraining.py -q
+```
+
+Verifica di questo passo: **27 test mirati passati in 27,76 s**, su dati sintetici,
+con due rank CPU/Gloo, confronto dei gradienti con batch globale (dropout spento),
+rank senza target, code disuguali, interruzione/resume, scritture/report rank zero,
+regressioni single-process e sharding con worker. Comando effettivamente eseguito:
+
+```bash
+python3 -m pytest tests/test_distributed.py \
+  tests/test_masked_pretraining.py::test_tiny_training_resume_constant_train_only_and_no_test_access \
+  tests/test_masked_pretraining.py::test_pretraining_cli_inspect_and_configuration \
+  tests/test_streaming_collide.py::test_distributed_single_row_group_spawn_workers_and_shared_views -q
+```
+
+Suite completa non eseguita in questo passo; CUDA/NCCL e cluster non verificati.
+Warning residui: deprecazioni Matplotlib/Pillow. Ogni esecuzione distribuita e ogni
+resume vanno avviati con un nuovo launcher torchrun, senza reinizializzare gruppi
+in sequenza nello stesso processo Python.
 
 ### Checkpoint, ripresa e caricamento nel classificatore
 

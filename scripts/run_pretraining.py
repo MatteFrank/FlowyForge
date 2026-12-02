@@ -42,6 +42,8 @@ def main():
                 processes[name] = path
             overrides["processes"] = processes
         config = load_pretraining_config(args.config, overrides)
+        from flowyforge.training.distributed import require_single_process_pretraining
+        require_single_process_pretraining(config)  # Before timing hooks touch CUDA or outputs.
         output = Path(config["output_dir"])
         from flowyforge.training.classification_run import resolve_device
         from flowyforge.training.run_statistics import computation_statistics

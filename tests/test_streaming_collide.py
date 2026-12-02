@@ -93,6 +93,98 @@ def test_spawn_workers_replay_the_same_rows_as_single_process(tmp_path):
     assert len(actual) == len(sources)
 
 
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("row_group_size", [5, 100])
+def test_rank_worker_sharding_coverage_replay_and_provenance(tmp_path, monkeypatch, world_size, shared, row_group_size):
+    # Few files per class; row_group_size=100 deliberately gives fewer row
+    # groups than ranks/workers. Non-divisible sizes exercise interval edges.
+    source = make_sources(tmp_path, rows=7)
+    for path in tmp_path.glob("*/*.parquet"):
+        table = pq.read_table(path)
+        pq.write_table(table, path, row_group_size=row_group_size)
+    source["max_events_per_class"] = 17
+    if shared:
+        partitions = streaming.create_partition_manifest(source)
+        manifest = streaming.bind_partition_manifest(partitions, source, collection_limits=LIMITS)
+    else:
+        manifest = build_manifest(source, collection_limits=LIMITS)
+    before = copy.deepcopy(manifest)
+    all_splits = {}
+    for split in ("train", "validation", "test"):
+        monkeypatch.setattr(streaming, "get_worker_info", lambda: None)
+        expected = list(StreamingDataset(manifest, split, shuffle_buffer=3))
+        expected_metadata = {(e.metadata["source_file"], e.metadata["source_row"]): e.metadata for e in expected}
+        all_splits[split] = set(expected_metadata)
+        by_rank = {}
+        for workers in (1, 3):
+            parts = []
+            for rank in range(world_size):
+                rank_ids = set()
+                for worker_id in range(workers):
+                    monkeypatch.setattr(streaming, "get_worker_info", lambda worker_id=worker_id, workers=workers:
+                        SimpleNamespace(id=worker_id, num_workers=workers) if workers > 1 else None)
+                    dataset = StreamingDataset(manifest, split, rank=rank, world_size=world_size,
+                                               read_batch_size=3, shuffle_buffer=3)
+                    for epoch in (1, 2):
+                        dataset.set_epoch(epoch)
+                        events = list(dataset)
+                        assert [e.metadata for e in events] == [e.metadata for e in dataset]
+                        keys = identities(events)
+                        assert len(keys) == len(events)
+                        assert all(e.metadata == expected_metadata[(e.metadata["source_file"], e.metadata["source_row"])] for e in events)
+                        if epoch == 1:
+                            original = keys
+                        else:
+                            assert keys == original
+                    assert not rank_ids & keys
+                    rank_ids |= keys
+                    parts.append(keys)
+                if workers == 1:
+                    by_rank[rank] = rank_ids
+                else:
+                    assert rank_ids == by_rank[rank]  # Rank ownership does not depend on worker count.
+            assert set.union(*parts) == all_splits[split]
+            assert sum(map(len, parts)) == len(all_splits[split])  # All pairwise intersections empty.
+    assert not all_splits["train"] & all_splits["validation"]
+    assert not all_splits["train"] & all_splits["test"]
+    assert not all_splits["validation"] & all_splits["test"]
+    assert manifest == before
+
+
+def test_distributed_single_row_group_spawn_workers_and_shared_views(tmp_path):
+    processes = {}
+    for name in ("a", "b"):
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(pa.Table.from_pylist([{"FullReco_PUPPIMET_MET": [float(i)],
+            "FullReco_PUPPIMET_Phi": [0.1], "L1T_PUPPIMET_MET": [float(i + 1)],
+            "L1T_PUPPIMET_Phi": [0.2]} for i in range(13)]), path)
+        processes[name] = str(path)
+    source = {"processes": processes}
+    partitions = streaming.create_partition_manifest(source)
+    full = streaming.bind_partition_manifest(partitions, source, collection_limits=LIMITS)
+    l1t = streaming.bind_partition_manifest(partitions, source, collection_limits=LIMITS, view="L1T")
+    expected = partition_ids(full, "train")
+    seen = []
+    for rank in range(4):
+        dataset = StreamingDataset(full, "train", rank=rank, world_size=4, purpose="pretraining", read_batch_size=2)
+        local_ids = partition_ids(full, "train", rank=rank, world_size=4)
+        assert local_ids == partition_ids(l1t, "train", rank=rank, world_size=4)
+        loader = DataLoader(dataset, batch_size=3, num_workers=2, multiprocessing_context="spawn",
+                            collate_fn=collate_event_batches, worker_init_fn=_init_worker, timeout=30)
+        actual = [e["event_id"] for batch in loader for e in batch.metadata["events"]]
+        assert len(actual) == len(set(actual)) and set(actual) == local_ids
+        seen.extend(actual)
+    assert len(seen) == len(set(seen)) and set(seen) == expected
+
+
+@pytest.mark.parametrize("rank,world_size", [(-1, 2), (2, 2), (0, 0), (False, 1), (0, True), (0.5, 2)])
+def test_invalid_dataset_ranks(tmp_path, rank, world_size):
+    manifest = build_manifest(make_sources(tmp_path, rows=3), collection_limits=LIMITS)
+    with pytest.raises(ValueError, match="integer world_size"):
+        StreamingDataset(manifest, "train", rank=rank, world_size=world_size)
+
+
 def test_audit_units_missing_values_and_truncation(tmp_path):
     processes = {}
     for name in ("a", "b"):

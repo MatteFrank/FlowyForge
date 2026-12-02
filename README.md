@@ -1116,6 +1116,76 @@ estimatore costante possibile per una Huber. Un piccolo smoke può restare peggi
 della costante: non è un risultato scientifico di transfer. Non viene valutato
 il test downstream e non viene generato un report ROC per questo task.
 
+### Infrastruttura DDP opzionale: solo runtime e sharding (passo 1)
+
+Il solo YAML di pretraining accetta una sezione top-level opzionale:
+
+```yaml
+distributed:
+  enabled: false
+  backend: auto
+```
+
+Ometterla equivale al default disabilitato. Il resolver della classificazione
+non cambia e i checkpoint single-process precedenti restano riutilizzabili.
+**Il loop di ottimizzazione DDP non è ancora implementato**: `enabled: true`
+viene rifiutato da `run_pretraining` sia per train sia per inspect, prima di
+leggere dati, scrivere output o inizializzare gruppi. Anche `torchrun` con
+`WORLD_SIZE > 1` e DDP disabilitato fallisce esplicitamente, evitando trainer
+indipendenti sulla stessa directory. I normali comandi single-process restano
+quelli descritti sopra; `run.sbatch` continua a lanciare esperimenti indipendenti.
+
+Per il successivo passo è disponibile `flowyforge.training.distributed`:
+
+- `launcher_environment()` verifica e restituisce `(rank, local_rank, world_size)`
+  da `RANK`, `LOCAL_RANK`, `WORLD_SIZE`; senza launcher restituisce `(0, 0, 1)`.
+- `initialize_distributed(options, device="cpu", timeout_seconds=120)` inizializza
+  solo se abilitato, tramite `env://`, con `MASTER_ADDR` e `MASTER_PORT` validi.
+  `auto` seleziona Gloo su CPU o NCCL su CUDA. La CUDA locale viene scelta con
+  `LOCAL_RANK`, senza modificare `CUDA_VISIBLE_DEVICES`; un indice esplicito
+  incompatibile viene rifiutato. MPS e combinazioni backend/device diverse non
+  sono supportati dal runtime distribuito.
+- Il contesto espone `rank`, `local_rank`, `world_size`, `device`, `backend`,
+  `is_main`, `barrier()` e `close()`. Usarlo con `with` assicura la distruzione del
+  gruppo anche in caso di eccezione. Non adotta gruppi già inizializzati; non va
+  inizializzato nei worker del DataLoader. Da disabilitato non crea alcun gruppo.
+
+Queste convenzioni seguono le API native
+[PyTorch distributed](https://docs.pytorch.org/docs/2.7/distributed.html).
+Il runtime è testabile separatamente; non collega ancora DDP al modello.
+
+`StreamingDataset(..., rank=0, world_size=1)` conserva esattamente il percorso
+precedente, compresi task per row group e seed di shuffle. Con più rank, per
+ogni processo fisico di M righe il rank r possiede l'intervallo
+`[floor(M*r/W), floor(M*(r+1)/W))`, ulteriormente diviso fra i suoi worker.
+Si leggono solo i row group sovrapposti all'intervallo e si intersecano le righe
+con lo split già assegnato **prima** di convertirle in oggetti. Soltanto i row
+group attraversati da un confine possono essere letti da più consumatori; anche
+un singolo row group può quindi alimentare più rank senza duplicare eventi.
+L'appartenenza al rank non cambia con epoca o numero dei worker. ID, provenienza,
+feature, maschere basate sugli ID e manifest originali restano invariati.
+
+Non vengono aggiunti né scartati eventi: ogni split è coperto una volta sola.
+I conteggi selezionati e i batch possono essere diversi fra rank, anche vuoti;
+questa API **non garantisce lo stesso numero di passi optimizer**. Equalizzazione
+dei passi, aggregazione delle loss/metriche, scritture rank-zero, checkpoint e
+resume distribuiti sono rinviati al passo 2. Non usare ancora il reader sharded
+in un loop DDP senza gestire queste condizioni. Il DataLoader conserva le sue
+opzioni: `drop_last=True` può scartare code locali; i test usano `False`.
+
+Verifiche ripetibili su CPU, Parquet sintetici e processi locali:
+
+```bash
+python3 -m pytest tests/test_distributed.py tests/test_streaming_collide.py -q
+python3 -m pytest tests/ -q
+```
+
+Verifica del 2 dicembre 2026: **262 test passati** con `python3 -m pytest tests/ -q`
+in 232,07 s, inclusi due processi Gloo reali su CPU e sharding con 1/2/4 rank.
+Assegnazione CUDA/NCCL verificata con mock, senza training GPU o job sul cluster.
+Restano warning di deprecazione Matplotlib/Pillow. I due casi FullReco/L1T del
+test CLI legacy usano ora il cap YAML supportato, conservando tutte le assertion.
+
 ### Checkpoint, ripresa e caricamento nel classificatore
 
 Ogni directory contiene:
@@ -2011,7 +2081,8 @@ usare `--gres=gpu:TIPO:1` con il nome restituito da `sinfo`.
 
 Ogni elemento esegue **un solo trainer su un solo device** tramite `srun`.
 Il parallelismo implementato è fra esperimenti/vista e nella lettura dei batch;
-non esiste DDP o distribuzione di un unico modello fra GPU/nodi. Non dividere i
+non esiste ancora un loop di training DDP fra GPU/nodi (solo le utility runtime
+e sharding descritte sopra). Non dividere i
 processi fisici o ricreare gli split per ogni job: riusare gli stessi Parquet e
 manifest. L'array mantiene invariati eventi e protocollo del YAML e cambia vista
 e directory (`OUTPUT_ROOT/fullreco`, `OUTPUT_ROOT/l1t`). Per ulteriori esperimenti,

@@ -314,9 +314,15 @@ def test_training_cli_saves_reloadable_best_checkpoint(tmp_path, view):
         pq.write_table(pa.Table.from_pylist(rows), path)
         sources[name] = path
     output = tmp_path / "training"
+    # Legacy sampling caps are YAML settings; the old CLI flag is partition-only.
+    run_config = tmp_path / "classification.yaml"
+    legacy = yaml.safe_load((root / "configs/runs/classification.yaml").read_text())
+    legacy["sources"]["small"]["max_events_per_class"] = 10
+    run_config.write_text(yaml.safe_dump(legacy))
     command = [sys.executable, str(root / "scripts/run_classification.py"),
+               "--config", str(run_config),
                "--view", view, "--model-config", str(root / "configs/models/foundation_tiny.yaml"),
-               "--max-events-per-class", "10", "--epochs", "2", "--batch-size", "4",
+               "--epochs", "2", "--batch-size", "4",
                "--num-workers", "2" if view == "FullReco" else "0",
                "--device", "cpu", "--seed", "7", "--output-dir", str(output)]
     for name, path in sources.items():

@@ -13,6 +13,7 @@ import torch
 import yaml
 
 from flowyforge.training.checkpointing import _rng_state, _restore_rng, _save_checkpoint
+from flowyforge.training.distributed import distributed_options, require_single_process_pretraining
 from flowyforge.core.config import load_yaml
 from flowyforge.data_plugins.collide_v2.streaming import bind_partition_manifest, load_partition_manifest
 from flowyforge.model_plugins.foundation_encoder import (
@@ -29,6 +30,7 @@ from flowyforge.training.classification_run import (
 def load_pretraining_config(path, overrides=None):
     path = Path(path).expanduser().resolve()
     raw = load_yaml(path)
+    distributed = distributed_options(raw.pop("distributed", None))
     if "downstream" in raw or "max_train_events_downstream" in (overrides or {}):
         raise ValueError("Downstream settings are not supported by pretraining; use the full training partition.")
     from flowyforge.analysis.pretraining_report import report_options
@@ -44,6 +46,7 @@ def load_pretraining_config(path, overrides=None):
     config.pop("evaluation")  # Supervised evaluation settings have no role in masking.
     config["pretraining"] = masking
     config["reporting"] = reporting
+    config["distributed"] = distributed
     task = _task(config)
     config["pretraining"]["targets"] = task.targets
     return config
@@ -147,6 +150,8 @@ def _epoch(model, loader, task, device, *, epoch, baseline, optimizer=None, grad
 def _resume_protocol(config):
     protocol = copy.deepcopy(config)
     protocol.pop("reporting", None)  # Diagnostics never affect optimization or resume compatibility.
+    if not protocol.get("distributed", {}).get("enabled", False):
+        protocol.pop("distributed", None)  # Preserve old single-process resume protocols.
     for key in ("config_path", "model_config_path", "output_dir"):
         protocol.pop(key)
     # Epoch-boundary resume; only extend the horizon or change runtime device.
@@ -156,6 +161,7 @@ def _resume_protocol(config):
 
 
 def run_pretraining(config, *, inspect_only=False, resume=None):
+    require_single_process_pretraining(config)
     output = Path(config["output_dir"]).expanduser()
     saved = None
     if resume:

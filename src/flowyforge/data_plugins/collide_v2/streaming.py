@@ -715,7 +715,7 @@ def _tasks(process, worker_id=0, num_workers=1):
     return tasks
 
 
-def _iter_process(process, tasks, split, reader, read_batch_size, *, audit=False, selected_override=None):
+def _iter_process(process, tasks, split, reader, read_batch_size, *, audit=False, selected_override=None, row_range=None):
     specs = default_collection_specs(reader["collection_limits"])
     selected = process["selected_indices"] if selected_override is None else selected_override
     explicit_split = split is not None and "split_indices" in process
@@ -750,6 +750,11 @@ def _iter_process(process, tasks, split, reader, read_batch_size, *, audit=False
                     keep = ranks < train_end if split == "train" else (
                         (ranks >= train_end) & (ranks < validation_end) if split == "validation" else ranks >= validation_end)
                     positions, indices = positions[keep], indices[keep]
+                if row_range is not None:
+                    # Intersect AFTER split selection: explicit split_indices
+                    # must not override rank ownership as they do sampling caps.
+                    keep = (indices >= row_range[0]) & (indices < row_range[1])
+                    positions, indices = positions[keep], indices[keep]
                 if len(positions):
                     rows = batch.take(pa.array(positions)).to_pylist()
                     for index, row in zip(indices, rows):
@@ -776,10 +781,14 @@ def _iter_process(process, tasks, split, reader, read_batch_size, *, audit=False
 
 
 class StreamingDataset(IterableDataset):
-    """Worker-sharded row groups, proportionally mixed classes and bounded shuffle."""
+    """Worker-sharded row groups, or rank/worker row ranges, with bounded shuffle.
+
+    Multi-rank ownership is fixed across epochs and independent of worker count.
+    No padding, duplication or dropped tail: shards may be unequal or empty.
+    """
 
     def __init__(self, manifest, split, *, read_batch_size=128, shuffle_buffer=512,
-                 purpose="downstream", **reader_overrides):
+                 purpose="downstream", rank=0, world_size=1, **reader_overrides):
         super().__init__()
         if (manifest.get("version"), manifest.get("algorithm")) not in {
             (1, "uniform-cap-feistel6-split-v1"), (2, "partition-binding-v1")
@@ -795,10 +804,13 @@ class StreamingDataset(IterableDataset):
             raise ValueError("Checkpoint selection requires the validation split only.")
         if any(type(value) is not int or value < 1 for value in (read_batch_size, shuffle_buffer)):
             raise ValueError("read_batch_size and shuffle_buffer must be positive integers.")
+        if type(world_size) is not int or world_size < 1 or type(rank) is not int or not 0 <= rank < world_size:
+            raise ValueError("Require integer world_size >= 1 and 0 <= rank < world_size.")
         if any(value != manifest["reader"].get(key) for key, value in reader_overrides.items()):
             raise ValueError("Reader overrides differ from the frozen manifest.")
         self.manifest, self.split, self.reader = manifest, split, manifest["reader"]
         self.read_batch_size, self.shuffle_buffer, self.epoch = read_batch_size, shuffle_buffer, 0
+        self.rank, self.world_size = rank, world_size
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -806,16 +818,32 @@ class StreamingDataset(IterableDataset):
     def __iter__(self) -> Iterator[EventBatch]:
         worker = get_worker_info()
         worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
-        rng = random.Random(_seed(self.manifest["seed"], f"{self.split}:{self.epoch if self.split == 'train' else 0}:{worker_id}"))
+        seed_key = f"{self.split}:{self.epoch if self.split == 'train' else 0}:{worker_id}"
+        if self.world_size > 1:
+            seed_key += f":rank:{self.rank}"
+        rng = random.Random(_seed(self.manifest["seed"], seed_key))
         streams, remaining = [], []
         for process in self.manifest["processes"]:
-            tasks = _tasks(process, worker_id, workers)
+            row_range = None
+            if self.world_size == 1:
+                tasks = _tasks(process, worker_id, workers)  # Exact legacy scheduling.
+            else:
+                # Partition each process's physical [0, num_rows) interval by
+                # rank, then worker. Only boundary row groups require shared
+                # reads; objects outside the owned interval are never decoded.
+                start = process["num_rows"] * self.rank // self.world_size
+                end = process["num_rows"] * (self.rank + 1) // self.world_size
+                width = end - start
+                row_range = (start + width * worker_id // workers, start + width * (worker_id + 1) // workers)
+                tasks = [task for task in _tasks(process) if row_range[0] < row_range[1]
+                         and task[0]["offset"] + task[2] < row_range[1]
+                         and task[0]["offset"] + task[2] + task[3] > row_range[0]]
             if self.split == "train":
                 rng.shuffle(tasks)
             if not tasks:
                 continue
-            streams.append(iter(_iter_process(process, tasks, self.split, self.reader, self.read_batch_size)))
-            # Exact with one worker, a scheduling estimate with row-group workers.
+            streams.append(iter(_iter_process(process, tasks, self.split, self.reader, self.read_batch_size, row_range=row_range)))
+            # Exact for one rank/worker, otherwise only a scheduling estimate.
             remaining.append(max(1, process["split_counts"][self.split] * sum(task[3] for task in tasks) / process["num_rows"]))
         buffer = []
         try:

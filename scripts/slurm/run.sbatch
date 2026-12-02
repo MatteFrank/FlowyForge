@@ -39,7 +39,7 @@
 # Fail on missing variables/failed commands, including commands in pipelines.
 set -euo pipefail
 if (( $# < 4 )); then
-    echo "Usage: sbatch [Slurm options] scripts/slurm/run.sbatch classification|pretraining CONFIG OUTPUT_ROOT cpu|cuda [--python PATH] [runner options]" >&2
+    echo "Usage: sbatch [Slurm options] scripts/slurm/run.sbatch classification|pretraining CONFIG OUTPUT_ROOT cpu|cuda [--out_run_flag SUFFIX] [--python PATH] [runner options]" >&2
     exit 2
 fi
 : "${SLURM_JOB_ID:?Submit with sbatch; do not train on the login node}"
@@ -64,7 +64,23 @@ esac
 # directory, NOT dirname "$0", to locate the checkout and relative data paths.
 cd "${FLOWYFORGE_REPO:-$SLURM_SUBMIT_DIR}"
 [[ -f scripts/run_classification.py ]] || { echo "Submit from the FlowyForge root." >&2; exit 2; }
+# Extract the wrapper-only suffix BEFORE creating logs. Keep other option/value
+# pairs for the existing parser; never forward --out_run_flag to Python.
+# Use a single directory component (letters, digits, dot, underscore or hyphen).
+out_run_flag=""; remaining=()
+while (( $# )); do
+    (( $# >= 2 )) || { echo "Missing value for $1" >&2; exit 2; }
+    if [[ $1 == --out_run_flag ]]; then
+        [[ $2 =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "Invalid --out_run_flag: use a nonempty suffix containing only letters, digits, ., _ or -." >&2; exit 2; }
+        out_run_flag=$2
+    else
+        remaining+=("$1" "$2")
+    fi
+    shift 2
+done
+set -- ${remaining[@]+"${remaining[@]}"}
 output="${output_root}/${view_dir}"
+[[ -z $out_run_flag ]] || output="${output}_${out_run_flag}"
 job_tag="${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID:-0}"
 mkdir -p "$output/slurm/$job_tag"
 job_log="$output/slurm/$job_tag/run.txt"
@@ -93,7 +109,8 @@ python_bin=${FLOWYFORGE_PYTHON:-"$PWD/.venv/bin/python"}
 # Pass supported options as Bash array elements (no eval, safe paths with spaces).
 # View/device/output/resume are controlled here to prevent array jobs colliding.
 # Options use TWO tokens: --epochs 20, not --epochs=20. {view} expands to the
-# lower-case output suffix in encoder paths, allowing separate pretrained views.
+# lower-case view name in encoder paths (without out_run_flag), allowing separate
+# pretrained views to be reused by runs with different output suffixes.
 extra=(); worker_override=""; stage=train
 while (( $# )); do
     (( $# >= 2 )) || { echo "Missing value for $1" >&2; exit 2; }
@@ -148,7 +165,7 @@ command=("$python_bin" -u "scripts/run_${runner}.py" --config "$config"
          ${extra[@]+"${extra[@]}"})  # Empty-array expansion also works with Bash 3 + nounset.
 
 # Explicit resume only; never silently restart or automatically skip a run.
-# Keep the SAME OUTPUT_ROOT, config, device and resources when resubmitting.
+# Keep the SAME OUTPUT_ROOT, --out_run_flag, config, device and resources when resubmitting.
 case "${FLOWYFORGE_RESUME:-0}" in
     0) ;;
     1)

@@ -1947,10 +1947,18 @@ un array è in coda o in esecuzione: il batch riusa i file del filesystem condiv
 ### Interfaccia e risorse
 
 ```text
-sbatch [opzioni Slurm] scripts/slurm/run.sbatch classification|pretraining CONFIG OUTPUT_ROOT cpu|cuda [--python PATH] [opzioni runner]
+sbatch [opzioni Slurm] scripts/slurm/run.sbatch classification|pretraining CONFIG OUTPUT_ROOT cpu|cuda [--out_run_flag SUFFIX] [--python PATH] [opzioni runner]
 ```
 
 Le opzioni Slurm precedono il file `.sbatch`; quelle del runner lo seguono.
+`--out_run_flag SUFFIX` aggiunge un suffisso alla directory del run: per esempio
+`--out_run_flag pilot_2` produce `OUTPUT_ROOT/fullreco_pilot_2` oppure
+`OUTPUT_ROOT/l1t_pilot_2`. Senza opzione i nomi restano `fullreco` e `l1t`.
+Il suffisso deve essere non vuoto e contenere solo lettere ASCII, cifre, `.`, `_`
+o `-`. Log interni e checkpoint usano questa directory; per il resume ripetere
+lo stesso suffisso. L'opzione non viene inoltrata a Python e non cambia `{view}`
+nei percorsi degli encoder né i nomi dei file Slurm `.out`/`.err`.
+
 `--python PATH` è un'opzione del wrapper: va dopo i quattro argomenti posizionali
 e non viene inoltrata ai runner. La scelta dell'interprete segue questa precedenza:
 

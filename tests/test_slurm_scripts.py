@@ -53,20 +53,24 @@ def launch(cluster, runner="classification", extra=(), device="cpu", **updates):
 
 
 @pytest.mark.parametrize("index,view", [("0", "FullReco"), ("1", "L1T")])
-def test_array_dispatch_and_literal_paths(cluster, index, view):
+@pytest.mark.parametrize("suffix", ["", "trial-1_v2.0"])
+def test_array_dispatch_and_literal_paths(cluster, index, view, suffix):
     result = launch(cluster, extra=["--encoder-checkpoint", "outputs/enc/{view}/encoder.pt", "--num-workers", "2",
-                                   "--max-train-events-downstream", "5"],
+                                   "--max-train-events-downstream", "5"] + (["--out_run_flag", suffix] if suffix else []),
                     SLURM_ARRAY_TASK_ID=index)
     assert result.returncode == 0, result.stderr
     _, output, env, _ = cluster
     saved = json.loads(Path(env["CAPTURE"]).read_text())
     args = saved["args"]
     assert args[args.index("--view") + 1] == view
-    assert args[args.index("--output-dir") + 1] == str(output / view.lower())
+    directory = output / (view.lower() + (f"_{suffix}" if suffix else ""))
+    assert args[args.index("--output-dir") + 1] == str(directory)
+    assert "--out_run_flag" not in args
     assert args[args.index("--encoder-checkpoint") + 1] == f"outputs/enc/{view.lower()}/encoder.pt"
     assert args[args.index("--max-train-events-downstream") + 1] == "5"
     assert saved["omp"] == "1"
-    assert "exit_code=0" in (output / view.lower() / f"slurm/123_{index}/run.txt").read_text()
+    log = (directory / f"slurm/123_{index}/run.txt").read_text()
+    assert "exit_code=0" in log and f"output={directory}\n" in log
 
 
 def test_defaults_without_extra_arguments(cluster):
@@ -130,19 +134,25 @@ def test_invalid_python_override_never_starts_training(cluster, tmp_path, kind):
 
 
 @pytest.mark.parametrize("runner,checkpoint", [("classification", "last_checkpoint.pt"), ("pretraining", "checkpoint.pt")])
-def test_explicit_resume_and_failure_exit_preserved(cluster, runner, checkpoint):
+@pytest.mark.parametrize("suffix", ["", "resume_test"])
+def test_explicit_resume_and_failure_exit_preserved(cluster, runner, checkpoint, suffix):
     _, output, env, _ = cluster
-    directory = output / "fullreco"
+    directory = output / ("fullreco" + (f"_{suffix}" if suffix else ""))
     directory.mkdir(parents=True)
     (directory / checkpoint).write_text("dispatch test only")
-    result = launch(cluster, runner, ["--epochs", "20"], FLOWYFORGE_RESUME="1", FAKE_EXIT="7")
+    result = launch(cluster, runner, ["--epochs", "20"] + (["--out_run_flag", suffix] if suffix else []),
+                    FLOWYFORGE_RESUME="1", FAKE_EXIT="7")
     assert result.returncode == 7
     args = json.loads(Path(env["CAPTURE"]).read_text())["args"]
     assert args[-2:] == ["--resume", str(directory / checkpoint)]
+    assert "--out_run_flag" not in args
     assert "exit_code=7" in (directory / "slurm/123_0/run.txt").read_text()
 
 
 @pytest.mark.parametrize("extra,env,expected", [
+    (["--out_run_flag"], {}, "Missing value"),
+    (["--out_run_flag", ""], {}, "Invalid --out_run_flag"),
+    (["--out_run_flag", "../other"], {}, "Invalid --out_run_flag"),
     (["--num-workers", "6"], {}, "cpus-per-task"),
     ([], {"SLURM_ARRAY_TASK_ID": "2"}, "Only array indices"),
     ([], {"SLURM_NTASKS": "2"}, "one task"),

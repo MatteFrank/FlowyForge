@@ -1,5 +1,5 @@
 [alias]
-    st = status -sb
+    st = status
     co = checkout
     sw = switch
     br = branch

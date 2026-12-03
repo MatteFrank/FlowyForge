@@ -16,7 +16,8 @@ import yaml
 from flowyforge.training.checkpointing import _rng_state, _restore_rng, _save_checkpoint, state_digest
 from flowyforge.training.distributed import (
     distributed_options, initialize_distributed, collective_phase, gather,
-    reduce_statistics, synchronized_batches,
+    reduce_statistics, synchronized_batches, checkpoint_metadata, validate_resume_distributed,
+    checkpoint_rng, wrap_model, reduce_epoch_counts,
 )
 from flowyforge.core.config import load_yaml
 from flowyforge.data_plugins.collide_v2.streaming import bind_partition_manifest, load_partition_manifest
@@ -214,17 +215,7 @@ def _distributed_training_epoch(model, loader, task, device, *, epoch, optimizer
             optimizer.step()
         counts["optimizer_steps"] += 1
         _accumulate(totals, statistics)
-    ranks = gather(runtime, counts)
-    combined = {key: sum(rank[key] for rank in ranks) for key in counts}
-    combined["optimizer_steps"] = counts["optimizer_steps"]  # Unique synchronized steps.
-    combined["per_rank"] = ranks
-    available = combined["num_events"] + combined["discarded_events"]
-    fraction = combined["discarded_events"] / available if available else 0.
-    combined["discard_fraction"] = fraction
-    if fraction > max_discard_fraction:
-        raise ValueError(f"Distributed training imbalance: discarded {combined['discarded_events']}/{available} "
-                         f"events ({fraction:.3%}), exceeding max_discard_fraction={max_discard_fraction}. "
-                         "Epoch not saved; reduce batch size/workers/ranks or explicitly revise the tail tolerance.")
+    combined = reduce_epoch_counts(runtime, counts, max_discard_fraction)
     return {**combined, **_summary(task, reduce_statistics(runtime, task, totals))}
 
 
@@ -270,14 +261,9 @@ def _run_pretraining(config, *, inspect_only=False, resume=None, runtime=None):
         digest = _manifest_digest(manifest)
         if saved and (saved["dataset_sha256"] != digest or saved["contract"] != contract):
             raise ValueError("Incompatible pretraining checkpoint: dataset manifest or encoder contract changed.")
-        distributed_metadata = ({"world_size": runtime.world_size, "backend": runtime.backend,
-                                 "device_type": runtime.device.type, "optimization": "global-counts-shortest-stream-v1",
-                                 "max_discard_fraction": distributed_options(config.get("distributed"))["max_discard_fraction"]}
-                                if runtime is not None else None)
-        if saved and saved.get("distributed") != distributed_metadata:
-            raise ValueError("Incompatible distributed resume: world size/backend/optimization protocol changed.")
-        if saved and runtime is not None and len(saved.get("rng_by_rank", [])) != runtime.world_size:
-            raise ValueError("Incomplete distributed checkpoint: per-rank RNG states are required.")
+        distributed_metadata = checkpoint_metadata(runtime, config.get("distributed"),
+                                                   optimization="global-counts-shortest-stream-v1")
+        validate_resume_distributed(saved, distributed_metadata)
         sharding = {"rank": runtime.rank, "world_size": runtime.world_size} if runtime is not None else {}
         # No test loader, test loss or test baseline, including in inspection.
         loaders = {"train": _loader(manifest, config, "train", purpose="pretraining", **sharding),
@@ -333,11 +319,8 @@ def _run_pretraining(config, *, inspect_only=False, resume=None, runtime=None):
             best_state, start = saved["best_encoder_state_dict"], saved["epoch"]
             from flowyforge.analysis.pretraining_report import selected_model_state
             best_model_state, _ = selected_model_state(saved)
-    training_model = model
+    training_model = wrap_model(model, runtime)
     if runtime is not None:
-        from torch.nn.parallel import DistributedDataParallel
-        training_model = DistributedDataParallel(model, find_unused_parameters=True, broadcast_buffers=False,
-            device_ids=[runtime.local_rank] if device.type == "cuda" else None)
         torch.manual_seed(config["seed"] + runtime.rank)
     with collective_phase(runtime, "RNG restore"):
         if saved:
@@ -357,7 +340,7 @@ def _run_pretraining(config, *, inspect_only=False, resume=None, runtime=None):
             best_loss, best_epoch = validation["loss"], epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.encoder.state_dict().items()}
             best_model_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        rngs = gather(runtime, _rng_state(device, loaders, local_cuda_only=runtime is not None))
+        rngs = checkpoint_rng(runtime, device, loaders)
         checkpoint = {"kind": "flowyforge.masked_pretraining", "version": 1, "epoch": epoch,
                       "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
                       "best_encoder_state_dict": best_state, "best_epoch": best_epoch, "best_loss": best_loss,
@@ -365,9 +348,9 @@ def _run_pretraining(config, *, inspect_only=False, resume=None, runtime=None):
                       "best_model_epoch": best_epoch if best_model_state is not None else None,
                       "history": history, "constant_baseline": baseline, "contract": contract,
                       "config": config, "protocol": _resume_protocol(config), "dataset_sha256": digest,
-                      "partition_sha256": partitions["sha256"], "rng": rngs[0]}
+                      "partition_sha256": partitions["sha256"], **rngs}
         if runtime is not None:
-            checkpoint.update(distributed=distributed_metadata, rng_by_rank=rngs)
+            checkpoint.update(distributed=distributed_metadata)
         with collective_phase(runtime, "checkpoint and encoder output"):
             if runtime is None or runtime.is_main:
                 _save_checkpoint(output / "checkpoint.pt", checkpoint)

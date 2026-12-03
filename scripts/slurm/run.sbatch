@@ -16,9 +16,10 @@
 # sbatch --partition=bare-metal-GPU --gres=gpu:1 ... run.sbatch ... cuda
 # CNAF also provides all-nodes (site default); choose an explicit partition here.
 #SBATCH --partition=bare-metal-nodes
-# Keep one model on one node; the current trainer has no MPI/DDP support.
+# Default: one node. Override --nodes=N for fixed-size DDP.
 #SBATCH --nodes=1
-# One task means one Python trainer; extra tasks would NOT speed up this model.
+# One task per node: a trainer when DDP is off, a torchrun agent when on.
+# For N nodes override BOTH --nodes=N --ntasks=N --ntasks-per-node=1.
 #SBATCH --ntasks=1
 # CPUs shared by Torch threads and data-loading workers within that trainer.
 #SBATCH --cpus-per-task=6
@@ -48,11 +49,6 @@ runner=$1; config=$2; output_root=$3; device=$4
 shift 4
 case "$runner" in classification|pretraining) ;; *) echo "Invalid runner: $runner" >&2; exit 2;; esac
 case "$device" in cpu|cuda) ;; *) echo "Device must be cpu or cuda (no silent fallback)." >&2; exit 2;; esac
-if [[ ${SLURM_NTASKS:-1} != 1 || ${SLURM_JOB_NUM_NODES:-1} != 1 ]]; then
-    echo "This runner requires one task on one node; parallelize independent runs with arrays." >&2
-    exit 2
-fi
-
 # Array membership changes ONLY the view/output directory, never event splits.
 # A single L1T run uses --array=1%1. Higher indices are deliberately rejected.
 case "${SLURM_ARRAY_TASK_ID:-0}" in
@@ -111,13 +107,14 @@ python_bin=${FLOWYFORGE_PYTHON:-"$PWD/.venv/bin/python"}
 # Options use TWO tokens: --epochs 20, not --epochs=20. {view} expands to the
 # lower-case view name in encoder paths (without out_run_flag), allowing separate
 # pretrained views to be reused by runs with different output suffixes.
-extra=(); worker_override=""; stage=train
+extra=(); worker_override=""; stage=train; rdzv_port=${FLOWYFORGE_RDZV_PORT:-}
 while (( $# )); do
     (( $# >= 2 )) || { echo "Missing value for $1" >&2; exit 2; }
     option=$1; value=$2; shift 2
     case "$option" in
         # Wrapper-only override: never forward this option to either Python CLI.
         --python) python_bin=$value; continue;;
+        --rdzv-port) rdzv_port=$value; continue;;
         --epochs|--batch-size|--seed|--partition-manifest|--data-root|--mode|--model-config|--process|--process-name|--downstream-mode) ;;
         --max-train-events-downstream)
             [[ $runner == classification ]] || { echo "--max-train-events-downstream requires classification/downstream." >&2; exit 2; };;
@@ -137,24 +134,70 @@ printf 'python=%s\n' "$python_bin" | tee -a "$job_log"
 # Respect training.cpu_threads from the EXISTING YAML; OMP alone cannot override
 # torch.set_num_threads in the runner. Reject an undersized allocation. Worker
 # count is a loading parallelism control, not a number of training processes.
-settings=$("$python_bin" - "$config" "$worker_override" "$SLURM_CPUS_PER_TASK" "$device" <<'PY'
-import sys
+settings=$("$python_bin" - "$config" "$worker_override" "$SLURM_CPUS_PER_TASK" "$device" "$rdzv_port" <<'PY'
+import sys, os, re, hashlib
 import yaml
 import torch
 with open(sys.argv[1], encoding="utf-8") as stream:
-    training = (yaml.safe_load(stream) or {}).get("training", {})
+    config = yaml.safe_load(stream) or {}
+    training = config.get("training", {})
+from flowyforge.training.distributed import distributed_options
+ddp = distributed_options(config.get("distributed"))["enabled"]
 threads = training.get("cpu_threads", 4)
 workers = int(sys.argv[2]) if sys.argv[2] else training.get("num_workers", 0)
 if type(threads) is not int or type(workers) is not int or threads < 1 or workers < 0:
     raise SystemExit("cpu_threads must be positive and num_workers non-negative integers.")
-if threads + workers > int(sys.argv[3]):
-    raise SystemExit("Request --cpus-per-task >= training.cpu_threads + num_workers (or reduce the YAML/worker settings).")
-if sys.argv[4] == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
-    raise SystemExit("CUDA run requires exactly one visible GPU: request --gres=gpu:1 and a CUDA-enabled PyTorch build.")
-print(threads, workers)
+nodes = int(os.environ.get("SLURM_JOB_NUM_NODES", "1"))
+tasks = int(os.environ.get("SLURM_NTASKS", "1"))
+if nodes < 1 or tasks < 1:
+    raise SystemExit("Invalid Slurm node/task allocation.")
+if not ddp and (nodes != 1 or tasks != 1):
+    raise SystemExit("DDP OFF requires one task on one node.")
+if ddp:
+    if tasks != nodes or os.environ.get("SLURM_NTASKS_PER_NODE", "1") != "1":
+        raise SystemExit("DDP requires exactly one launcher task per node: --ntasks=N --nodes=N --ntasks-per-node=1.")
+    distribution = os.environ.get("SLURM_TASKS_PER_NODE")
+    if distribution:
+        expanded = []
+        for item in distribution.split(","):
+            match = re.fullmatch(r"(\d+)(?:\(x(\d+)\))?", item)
+            if not match:
+                raise SystemExit("Invalid SLURM_TASKS_PER_NODE.")
+            expanded += [int(match[1])] * int(match[2] or 1)
+        if expanded != [1] * nodes:
+            raise SystemExit("DDP requires exactly one launcher task per node.")
+procs = 1
+if sys.argv[4] == "cuda":
+    visible = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if not ddp and visible != 1:
+        raise SystemExit("CUDA run requires exactly one visible GPU: request --gres=gpu:1 and a CUDA-enabled PyTorch build.")
+    if ddp:
+        allocation = os.environ.get("SLURM_GPUS_PER_NODE", os.environ.get("SLURM_GPUS_ON_NODE", ""))
+        if not re.fullmatch(r"(?:[A-Za-z0-9_-]+:)?[1-9][0-9]*", allocation):
+            raise SystemExit("DDP CUDA requires an explicit uniform GPU allocation: --gpus-per-node=N or --gres=gpu:N.")
+        procs = int(allocation.split(":")[-1])
+        if visible != procs:
+            raise SystemExit("Visible CUDA GPUs differ from the per-node allocation.")
+        per_task = os.environ.get("SLURM_GPUS_PER_TASK")
+        if per_task and int(per_task.split(":")[-1]) != procs:
+            raise SystemExit("GPU binding must expose all locally allocated GPUs to each torchrun agent.")
+if ddp and sys.argv[4] == "cpu":
+    procs = int(os.environ.get("FLOWYFORGE_NPROC_PER_NODE", "1"))
+if procs < 1:
+    raise SystemExit("FLOWYFORGE_NPROC_PER_NODE must be positive.")
+if threads + workers > int(sys.argv[3]) // procs:
+    raise SystemExit("Request --cpus-per-task >= local processes * (training.cpu_threads + num_workers).")
+# Job/array identity spreads rendezvous ports across concurrent allocations.
+# This is collision-aware, not a reservation: override for site port policies.
+tag = "-".join(os.environ.get(k, "0") for k in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_RESTART_COUNT"))
+port = int(sys.argv[5]) if sys.argv[5] else 15000 + int(hashlib.sha256(tag.encode()).hexdigest()[:8], 16) % 40000
+if not 1024 <= port <= 65535:
+    raise SystemExit("Rendezvous port must be in [1024, 65535].")
+print(threads, workers, int(ddp), nodes, procs, port, "flowyforge-" + tag)
+
 PY
 )
-read -r threads workers <<< "$settings"
+read -r threads workers ddp nodes local_procs rdzv_port rdzv_id <<< "$settings"
 # Bound native thread pools; the runner controls Torch threads using the YAML.
 export OMP_NUM_THREADS="$threads" MKL_NUM_THREADS="$threads"
 export OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
@@ -183,6 +226,40 @@ esac
     git rev-parse HEAD 2>/dev/null || true
 } | tee -a "$job_log"
 
-# One Slurm step, one Python trainer, using the allocated CPUs. Stdout/stderr
-# flow directly into the .out/.err files above. srun propagates Python failure.
-srun --ntasks=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores "${command[@]}"
+# Fixed-size launch: one Slurm agent task per node; torchrun owns global ranks.
+# Array elements remain independent jobs, each with its own view/output/rdzv ID.
+if [[ $ddp == 0 ]]; then
+    srun --ntasks=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores "${command[@]}"
+else
+    # Expand Slurm's compressed host list instead of guessing hostnames or IPs.
+    host_list=$(scontrol show hostnames "${SLURM_JOB_NODELIST:?Missing allocated node list}")
+    host_count=$(printf '%s\n' "$host_list" | wc -l)
+    (( host_count == nodes )) || { echo "Node list differs from SLURM_JOB_NUM_NODES." >&2; exit 2; }
+    master_host=${host_list%%$'\n'*}
+    [[ -n $master_host ]] || { echo "Empty rendezvous hostname." >&2; exit 2; }
+    # Remove the existing python -u prefix, retaining the SINGLE runner parser.
+    command=("$python_bin" -u -m torch.distributed.run --nnodes="$nodes" --nproc-per-node="$local_procs"
+             --rdzv-backend=c10d --rdzv-id="$rdzv_id" --rdzv-endpoint="$master_host:$rdzv_port"
+             --max-restarts=0 --rdzv-conf=join_timeout=120 "${command[@]:2}")
+    printf 'ddp_nodes=%s\nprocesses_per_node=%s\nrdzv_endpoint=%s:%s\nrdzv_id=%s\n' \
+        "$nodes" "$local_procs" "$master_host" "$rdzv_port" "$rdzv_id" | tee -a "$job_log"
+    { printf 'distributed_command='; printf '%q ' "${command[@]}"; printf '\n'; } | tee -a "$job_log"
+    # Preflight runs on EVERY node before exec of its agent, including CUDA and
+    # allocation checks. A failure propagates through srun and kills peer tasks.
+    # The setup environment is exported by Slurm; shared venv/repo paths must exist.
+    agent_code='import os, sys, torch
+procs, device = int(sys.argv[1]), sys.argv[2]
+if device == "cuda":
+    visible = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    allocated = os.environ.get("SLURM_GPUS_ON_NODE", str(procs))
+    if visible != procs or int(allocated) != procs:
+        raise SystemExit("Node GPU allocation/CUDA visibility differs from torchrun processes per node")
+print("node_preflight=" + os.uname().nodename + " processes=" + str(procs), flush=True)
+os.execv(sys.argv[3], sys.argv[3:])'
+    # --gpu-bind=none exposes the entire node allocation to its single agent;
+    # workers choose their GPU using LOCAL_RANK, never SLURM_PROCID.
+    gpu_options=(); [[ $device != cuda ]] || gpu_options=(--gpu-bind=none)
+    srun --nodes="$nodes" --ntasks="$nodes" --ntasks-per-node=1 --kill-on-bad-exit=1 \
+         --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores ${gpu_options[@]+"${gpu_options[@]}"} \
+         "$python_bin" -c "$agent_code" "$local_procs" "$device" "${command[@]}"
+fi

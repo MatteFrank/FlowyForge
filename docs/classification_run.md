@@ -360,8 +360,9 @@ Il manifest legacy salva percorsi assoluti e fingerprint dei file. Per spostare
 i dati usare un run con partizioni condivise e `--data-root` in valutazione.
 La riproducibilità riguarda input/configurazione invariati; non garantisce identità
 bit a bit tra device e versioni PyTorch. Un nuovo cap o inventario produce un nuovo
-manifest. Il runner usa un singolo device, senza DDP; supporta il resume ai confini
-delle epoche con dati/protocollo e ambiente invariati.
+manifest. Il runner supporta un singolo device oppure DDP opzionale, anche multi-nodo;
+supporta il resume ai confini delle epoche con world size, dati/protocollo e ambiente
+invariati. Configurazione e comandi Slurm sono nel [README](../README.md#ddp-opzionale-pretraining-e-classificazionedownstream).
 
 ## Resume di classificazione
 

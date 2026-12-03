@@ -242,8 +242,8 @@ def compare_classification_runs(run_dirs, output_dir):
     left, right = runs
     if {left["view"], right["view"]} != {"FullReco", "L1T"}:
         raise ValueError("Comparison requires one FullReco run and one L1T run.")
-    for key in ("partition_sha256", "label_map", "training_protocol", "initial_state_sha256"):
-        if left.get(key) is None or left[key] != right.get(key):
+    for key in ("partition_sha256", "label_map", "training_protocol", "initial_state_sha256", "distributed"):
+        if (key != "distributed" and left.get(key) is None) or left.get(key) != right.get(key):
             raise ValueError(f"Runs are not comparable: {key} differs.")
     for key in ("signal_process", "background_acceptance", "min_background_events"):
         if left["config"]["evaluation"][key] != right["config"]["evaluation"][key]:
@@ -291,7 +291,7 @@ def _verify_downstream_checkpoint(directory, metrics):
     if mode not in {"scratch", "linear_probe", "finetune"}:
         raise ValueError("Unsupported downstream mode.")
     contract = encoder_contract(config["model"], config["data"])
-    for key in ("downstream", "input_contract", "training_protocol", "initial_state_sha256", "initialization", "label_map", "best_epoch", "best_validation_loss"):
+    for key in ("downstream", "input_contract", "training_protocol", "initial_state_sha256", "initialization", "label_map", "best_epoch", "best_validation_loss", "distributed"):
         if checkpoint.get(key) != metrics.get(key):
             raise ValueError(f"Downstream metrics/checkpoint mismatch: {key}.")
     if (downstream.get("mode") != mode or downstream.get("head_type") != "linear"
@@ -376,8 +376,8 @@ def compare_downstream_runs(run_dirs, output_dir):
         raise ValueError("Transfer comparison requires scratch, linear_probe and finetune.")
     reference = runs["scratch"]
     for metrics in runs.values():
-        for key in ("view", "partition_sha256", "label_map", "input_contract", "training_protocol"):
-            if metrics[key] != reference[key]:
+        for key in ("view", "partition_sha256", "label_map", "input_contract", "training_protocol", "distributed"):
+            if metrics.get(key) != reference.get(key):
                 raise ValueError(f"Downstream runs are not comparable: {key} differs.")
         for key in ("signal_process", "background_acceptance", "min_background_events"):
             if metrics["config"]["evaluation"][key] != reference["config"]["evaluation"][key]:
@@ -747,7 +747,7 @@ def write_classification_report(metrics: dict[str, Any], output_dir: str | Path)
                     ax.set_axisbelow(True)
                     save(fig, "data_diagnostics" if key == "diagnostics" else "preflight_audit", title)
 
-    for key in ("downstream", "performance", "training_run"):
+    for key in ("downstream", "performance", "training_run", "distributed", "training_observed"):
         if metrics.get(key):
             table(key, key.title(), _flatten(metrics[key]), ["quantity", "value"])
 

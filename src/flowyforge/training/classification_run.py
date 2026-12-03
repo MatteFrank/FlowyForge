@@ -1,7 +1,8 @@
-"""Single-device classification of bounded or full streaming COLLIDE samples."""
+"""Optional distributed classification of bounded or full streaming COLLIDE samples."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import errno
 import copy
 import hashlib
@@ -39,6 +40,11 @@ from flowyforge.data_plugins.collide_v2.streaming import (
 )
 from flowyforge.model_plugins import EventClassificationModel, FoundationEncoder, PerceiverConfig
 from flowyforge.model_plugins.foundation_encoder import encoder_contract
+from flowyforge.training.distributed import (
+    distributed_options, initialize_distributed, collective_phase, gather, is_main,
+    synchronized_batches, checkpoint_metadata, validate_resume_distributed,
+    checkpoint_rng, wrap_model, reduce_epoch_counts,
+)
 from flowyforge.training.checkpointing import _rng_state, _restore_rng, _save_checkpoint, state_digest
 
 
@@ -56,7 +62,11 @@ def load_run_config(path: str | Path, overrides: Mapping[str, Any] | None = None
     """Resolve YAML and explicit CLI overrides; reject misspelled settings."""
     path = Path(path).expanduser().resolve()
     raw = load_yaml(path)
-    return _resolve_run_config(raw, path, overrides)
+    options = distributed_options(raw.pop("distributed", None))
+    config = _resolve_run_config(raw, path, overrides)
+    if options["enabled"]:
+        config["distributed"] = options
+    return config
 
 
 def _resolve_run_config(raw: Mapping[str, Any], path: Path,
@@ -297,7 +307,8 @@ def _run_epoch(model: EventClassificationModel, loader: DataLoader, device: torc
                label_map: dict[str, int], *, optimizer: torch.optim.Optimizer | None = None,
                gradient_clip_norm: float = 1.0, log_every_batches: int = 100,
                description: str = "evaluation", diagnostics: dict[str, Any] | None = None,
-               score_writer: EvaluationScoreWriter | None = None) -> dict[str, Any]:
+               score_writer: EvaluationScoreWriter | None = None, distributed=None,
+               max_discard_fraction: float = .1) -> dict[str, Any]:
     training = optimizer is not None
     if training and score_writer is not None:
         raise ValueError("Persisted evaluation scores must use a frozen selected checkpoint, not training batches.")
@@ -305,21 +316,36 @@ def _run_epoch(model: EventClassificationModel, loader: DataLoader, device: torc
     confusion = torch.zeros((len(label_map), len(label_map)), dtype=torch.long, device=device)
     loss_sum, count = 0.0, 0
     started = time.monotonic()
-    with torch.set_grad_enabled(training):
-        for step, cpu_batch in enumerate(loader, 1):
-            if diagnostics is not None:
-                _update_diagnostics(diagnostics, cpu_batch)
-            batch = batch_to_device(cpu_batch, device)
-            if training:
-                optimizer.zero_grad(set_to_none=True)
+    counts = dict.fromkeys(("num_events", "batches", "optimizer_steps", "discarded_events", "discarded_batches"), 0)
+    batches = synchronized_batches(loader, distributed, counts) if distributed and training else loader
+    # Unequal validation streams do local forward only; reduce after everyone finishes.
+    validation_phase = collective_phase(distributed, "classification validation") if not training else nullcontext()
+    with validation_phase, torch.set_grad_enabled(training):
+        for step, cpu_batch in enumerate(batches, 1):
+            with collective_phase(distributed if training else None, "classification batch preparation"):
+                if diagnostics is not None:
+                    _update_diagnostics(diagnostics, cpu_batch)
+                batch = batch_to_device(cpu_batch, device)
+                if training:
+                    optimizer.zero_grad(set_to_none=True)
             logits = model(batch)
-            loss = nn.functional.cross_entropy(logits, batch.targets)
-            if not torch.isfinite(logits).all() or not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite logits/loss during {description}.")
+            with collective_phase(distributed if training else None, "classification loss"):
+                loss = nn.functional.cross_entropy(logits, batch.targets)
+                if not torch.isfinite(logits).all() or not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite logits/loss during {description}.")
+            n = len(batch.targets)
             if training:
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm, error_if_nonfinite=True)
-                optimizer.step()
+                objective = loss
+                if distributed:
+                    global_count = sum(gather(distributed, n))
+                    objective = loss * (distributed.world_size * n / global_count)
+                objective.backward()
+                with collective_phase(distributed, "classification optimizer"):
+                    nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm, error_if_nonfinite=True)
+                    optimizer.step()
+                counts["optimizer_steps"] += 1
+            counts["num_events"] += n
+            counts["batches"] += 1
             predicted = logits.detach().argmax(dim=-1)
             if score_writer is not None:
                 signal_label = score_writer.context["signal_label"]
@@ -334,14 +360,50 @@ def _run_epoch(model: EventClassificationModel, loader: DataLoader, device: torc
             n = len(batch.targets)
             loss_sum += loss.detach().item() * n
             count += n
-            if step % log_every_batches == 0:
+            if step % log_every_batches == 0 and is_main(distributed):
                 print(f"{description}: {count:,} events, loss={loss_sum/count:.5f}, "
                       f"{count / max(time.monotonic() - started, 1e-9):.1f} events/s", flush=True)
+    distributed_counts = None
+    if distributed:
+        # Only small sufficient statistics cross ranks; no event objects/scores.
+        values = gather(distributed, (loss_sum, count, confusion.cpu().tolist(), time.monotonic() - started,
+                                      diagnostics))
+        loss_sum = sum(v[0] for v in values)
+        count = sum(v[1] for v in values)
+        confusion = sum(torch.tensor(v[2], dtype=torch.long) for v in values)
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update(_merge_diagnostics([v[4] for v in values]))
+        if training:
+            distributed_counts = reduce_epoch_counts(distributed, counts, max_discard_fraction)
     if not count:
         raise ValueError(f"Empty {description} split. Increase the sample or adjust split fractions.")
     result = compute_confusion_metrics(confusion.cpu().tolist(), label_map)
     result.update(loss=loss_sum / count, duration_seconds=time.monotonic() - started)
+    if distributed:
+        result["duration_seconds"] = max(v[3] for v in values)
+        if distributed_counts is not None:
+            result["distributed_counts"] = distributed_counts
     result["events_per_second"] = count / max(result["duration_seconds"], 1e-9)
+    return result
+
+
+def _merge_diagnostics(items):
+    """Merge bounded collection counters, preserving feature order and field names."""
+    result = copy.deepcopy(items[0])
+    result["num_events"] = sum(item.get("num_events", 0) for item in items)
+    result["collections"] = {}
+    for item in items:
+        for name, group in item.get("collections", {}).items():
+            if name not in result["collections"]:
+                result["collections"][name] = copy.deepcopy(group)
+                continue
+            target = result["collections"][name]
+            for key, value in group.items():
+                if key == "missing_optional_fields":
+                    target[key] = sorted(set(target[key]) | set(value))
+                elif key != "feature_names":
+                    target[key] += value
     return result
 
 
@@ -358,6 +420,7 @@ def _performance(history):
 def _training_protocol(config):
     """Comparable scientific settings; runtime placement/logging can differ."""
     return {"seed": config["seed"], "model": config["model"],
+            **({"distributed": config["distributed"]} if config.get("distributed", {}).get("enabled") else {}),
             **({"max_train_events_downstream": config["downstream"]["max_train_events"]}
                if config.get("downstream", {}).get("max_train_events") else {}),
             "data": {key: value for key, value in config["data"].items() if key != "view"},
@@ -544,6 +607,8 @@ def _finish_diagnostics(diagnostics: dict[str, Any]) -> None:
 
 def _resume_protocol(config):
     protocol = copy.deepcopy(config)
+    if not protocol.get("distributed", {}).get("enabled", False):
+        protocol.pop("distributed", None)
     for key in ("config_path", "model_config_path", "output_dir"):
         protocol.pop(key, None)
     protocol["training"].pop("epochs", None)
@@ -638,7 +703,7 @@ def _training_run(saved, source, start, epoch, config, runtime):
                                "identity across accelerators, workers, library versions or hardware. No mid-epoch resume."}
 
 
-def _validate_restored_training(model, optimizer, saved, config, manifest, device, loaders):
+def _validate_restored_training(model, optimizer, saved, config, manifest, device, loaders, distributed=None):
     """Validate all restored state before replacing any existing run artifacts."""
     try:
         names = [name for name, p in model.named_parameters() if p.requires_grad]
@@ -697,11 +762,12 @@ def _validate_restored_training(model, optimizer, saved, config, manifest, devic
                     or any(m.training for m in model.encoder.modules())
                     or _initial_state_digest(model.encoder) != metadata["initial_encoder_sha256"]):
                 raise ValueError("Linear probe resume changed encoder weights/freezing/eval mode.")
-        if set(saved["rng"]["loaders"]) != set(loaders):
+        rng = saved["rng_by_rank"][distributed.rank] if distributed else saved["rng"]
+        if set(rng["loaders"]) != set(loaders):
             raise ValueError("Incomplete DataLoader RNG state.")
-        if device.type in {"cuda", "mps"} and device.type not in saved["rng"]:
+        if device.type in {"cuda", "mps"} and device.type not in rng and not (device.type == "cuda" and "cuda_local" in rng):
             raise ValueError("Missing accelerator RNG state.")
-        _restore_rng(saved["rng"], device, loaders)
+        _restore_rng(rng, device, loaders)
     except (KeyError, TypeError, RuntimeError, IndexError, AttributeError, OverflowError) as exc:
         raise ValueError(f"Invalid/incomplete classifier/optimizer/RNG resume state: {exc}") from exc
 
@@ -759,103 +825,127 @@ def _archive_run(output):
     print(f"Previous/partial evaluation preserved: {archive}", flush=True)
 
 
-def run_classification(config: dict[str, Any], *, inspect_only: bool = False, resume=None) -> dict[str, Any]:
+def _run_classification(config: dict[str, Any], *, inspect_only: bool = False, resume=None, distributed=None) -> dict[str, Any]:
     """Train or resume at an epoch boundary; select exclusively on validation."""
-    output = Path(config["output_dir"]).expanduser()
-    if resume and inspect_only:
-        raise ValueError("Resume is supported only for training, not inspection.")
-    saved, resume_source = _read_resume(resume, output, config) if resume else (None, None)
-    if not resume and any((output / name).exists() for name in (
-            "checkpoint.pt", "last_checkpoint.pt", "history.json", "metrics.json", "scores")):
-        raise FileExistsError(f"Refusing to overwrite an existing run: {output}. Use --resume or a new --output-dir.")
-    device = resolve_device(config["training"]["device"]) if not inspect_only else torch.device("cpu")
-    runtime = _runtime(device)
-    if saved and saved["runtime"] != runtime:
-        raise ValueError("Resume runtime differs (device/software/platform); use the original environment.")
-    print("Building dataset manifest and checking Parquet schemas...", flush=True)
-    reader = {key: value for key, value in _reader_settings(config).items() if key != "read_batch_size"}
-    partitions = None
-    if config.get("partition_manifest"):
-        partitions = load_partition_manifest(config["partition_manifest"])
-        for key in ("validation_fraction", "test_fraction"):
-            if config["data"][key] != partitions[key]:
-                raise ValueError(f"{key} differs from the saved partition manifest.")
-        manifest = bind_partition_manifest(partitions, config["source"], **reader)
-    else:
-        manifest = build_manifest(config["source"], seed=config["seed"],
-                                  validation_fraction=config["data"]["validation_fraction"],
-                                  test_fraction=config["data"]["test_fraction"], **reader)
-    _binary_settings(config, manifest)
-    training_manifest, training_selection = _downstream_training_subset(manifest, config)
-    # Fast input metadata is already bound and checked; do not rehash all payloads
-    # here or claim dummy content hashes. The exact partition/binding digests
-    # still protect resume, and cross-policy checkpoint reuse remains forbidden.
-    source_hashes = ({} if manifest.get("check_integrity_SHA256") == "fast" else
-                     {f["path"]: f.get("sha256") or sha256_file(f["path"])
-                      for process in manifest["processes"] for f in process["files"]})
-    if saved:
-        _validate_resume_binding(saved, manifest, source_hashes, output)
-        _check_training_subset(saved["initial_metadata"].get("downstream_training"), training_selection)
-        preflight = json.loads((output / "preflight.json").read_text())
-    else:
-        if inspect_only and config.get("downstream"):
-            _downstream_metadata(_make_model(config, manifest["label_map"]), config, manifest)
-        preflight = inspect_dataset(manifest, audit_events_per_class=config["data"]["audit_events_per_class"],
-                                    **_reader_settings(config))
-    if training_selection is not None:
-        preflight = {**preflight, "downstream_training": training_selection}
-    print(f"Classes: {manifest['label_map']}; device: {device}", flush=True)
-    for warning in preflight.get("warnings", []):
-        print(f"Preflight: {warning}", flush=True)
-
-    seed, settings = config["seed"], config["training"]
-    model = optimizer = None
-    if not inspect_only:
-        random.seed(seed)
-        np.random.seed(seed % 2**32)
-        torch.manual_seed(seed)
-        torch.set_num_threads(settings["cpu_threads"])
-        if device.type == "cuda":
-            torch.cuda.manual_seed_all(seed)
-        # Resume loads the downstream state, never reimports the original pretrained weights.
-        model = _make_model(config, manifest["label_map"], initialize_encoder=saved is None).to(device)
-        optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
-                                      lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
-        loaders = {name: _loader(training_manifest if name == "train" else manifest, config, name)
-                   for name in ("train", "validation")}
+    with collective_phase(distributed, "classification preparation"):
+        output = Path(config["output_dir"]).expanduser()
+        if resume and inspect_only:
+            raise ValueError("Resume is supported only for training, not inspection.")
+        saved, resume_source = _read_resume(resume, output, config) if resume else (None, None)
+        if not resume and any((output / name).exists() for name in (
+                "checkpoint.pt", "last_checkpoint.pt", "history.json", "metrics.json", "scores")):
+            raise FileExistsError(f"Refusing to overwrite an existing run: {output}. Use --resume or a new --output-dir.")
+        device = distributed.device if distributed else (resolve_device(config["training"]["device"]) if not inspect_only else torch.device("cpu"))
+        runtime = _runtime(torch.device(device.type) if distributed else device)
+        ddp_metadata = checkpoint_metadata(distributed, config.get("distributed"),
+                                           optimization="sample-counts-shortest-stream-v1")
+        validate_resume_distributed(saved, ddp_metadata)
+        if saved and saved["runtime"] != runtime:
+            raise ValueError("Resume runtime differs (device/software/platform); use the original environment.")
+        print("Building dataset manifest and checking Parquet schemas...", flush=True)
+        reader = {key: value for key, value in _reader_settings(config).items() if key != "read_batch_size"}
+        partitions = None
+        if config.get("partition_manifest"):
+            partitions = load_partition_manifest(config["partition_manifest"])
+            for key in ("validation_fraction", "test_fraction"):
+                if config["data"][key] != partitions[key]:
+                    raise ValueError(f"{key} differs from the saved partition manifest.")
+            manifest = bind_partition_manifest(partitions, config["source"], **reader)
+        else:
+            manifest = build_manifest(config["source"], seed=config["seed"],
+                                      validation_fraction=config["data"]["validation_fraction"],
+                                      test_fraction=config["data"]["test_fraction"], **reader)
+        _binary_settings(config, manifest)
+        training_manifest, training_selection = _downstream_training_subset(manifest, config)
+        # Fast input metadata is already bound and checked; do not rehash all payloads
+        # here or claim dummy content hashes. The exact partition/binding digests
+        # still protect resume, and cross-policy checkpoint reuse remains forbidden.
+        source_hashes = ({} if manifest.get("check_integrity_SHA256") == "fast" else
+                         {f["path"]: f.get("sha256") or sha256_file(f["path"])
+                          for process in manifest["processes"] for f in process["files"]})
         if saved:
-            _validate_restored_training(model, optimizer, saved, config, manifest, device, loaders)
-            _archive_run(output)
-            print(f"Resuming after completed epoch {saved['epoch']}; total requested epochs: {settings['epochs']}.", flush=True)
+            _validate_resume_binding(saved, manifest, source_hashes, output)
+            _check_training_subset(saved["initial_metadata"].get("downstream_training"), training_selection)
+            preflight = json.loads((output / "preflight.json").read_text())
+        else:
+            if inspect_only and config.get("downstream"):
+                _downstream_metadata(_make_model(config, manifest["label_map"]), config, manifest)
+            preflight = inspect_dataset(manifest, audit_events_per_class=config["data"]["audit_events_per_class"],
+                                        **_reader_settings(config))
+        if training_selection is not None:
+            preflight = {**preflight, "downstream_training": training_selection}
+        print(f"Classes: {manifest['label_map']}; device: {device}", flush=True)
+        for warning in preflight.get("warnings", []):
+            print(f"Preflight: {warning}", flush=True)
 
+        seed, settings = config["seed"], config["training"]
+        model = optimizer = None
+        if not inspect_only:
+            random.seed(seed)
+            np.random.seed(seed % 2**32)
+            torch.manual_seed(seed)
+            torch.set_num_threads(settings["cpu_threads"])
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(seed)
+            # Resume loads the downstream state, never reimports the original pretrained weights.
+            model = _make_model(config, manifest["label_map"], initialize_encoder=saved is None).to(device)
+            optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+                                          lr=settings["learning_rate"], weight_decay=settings["weight_decay"])
+            sharding = {"rank": distributed.rank, "world_size": distributed.world_size} if distributed else {}
+            loaders = {name: _loader(training_manifest if name == "train" else manifest, config, name, **sharding)
+                       for name in ("train", "validation")}
+            if saved:
+                _validate_restored_training(model, optimizer, saved, config, manifest, device, loaders, distributed)
+                print(f"Resuming after completed epoch {saved['epoch']}; total requested epochs: {settings['epochs']}.", flush=True)
+
+    if distributed:
+        signature = state_digest({"config": config, "manifest": _manifest_digest(manifest),
+                                  "resume": saved["state_sha256"] if saved else None, "inspect": inspect_only})
+        if len(set(gather(distributed, signature))) != 1:
+            raise ValueError("Ranks disagree on classification configuration/dataset/resume.")
     # All resume checks succeeded before any existing artifacts are replaced.
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    if partitions is not None:
-        _write_json(output / "partitions.json", partitions)
-    _write_json(output / "dataset_manifest.json", manifest)
-    _write_json(output / "preflight.json", preflight)
+    with collective_phase(distributed, "classification preflight output"):
+        if is_main(distributed):
+            if saved:
+                _archive_run(output)
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            if partitions is not None:
+                _write_json(output / "partitions.json", partitions)
+            _write_json(output / "dataset_manifest.json", manifest)
+            _write_json(output / "preflight.json", preflight)
     if inspect_only:
         return preflight
 
-    start = saved["epoch"] if saved else 0
-    history = copy.deepcopy(saved["history"]) if saved else []
-    best_loss, best_epoch = (saved["best_loss"], saved["best_epoch"]) if saved else (math.inf, 0)
-    best_payload = copy.deepcopy(saved["best_checkpoint"]) if saved else None
-    diagnostics = copy.deepcopy(saved["diagnostics"]) if saved else {
-        "scope": "all selected rows once: first train epoch, final validation and test"}
-    first_train = copy.deepcopy(saved["first_train"]) if saved else None
-    metrics = _base_metrics(config, manifest, preflight, device, training_selection=training_selection)
-    if saved:
-        metrics.update(copy.deepcopy(saved["initial_metadata"]))
-    else:
-        metrics.update(initialization="random_from_scratch", initial_state_sha256=_initial_state_digest(model))
-        if config.get("downstream"):
-            metrics["downstream"] = _downstream_metadata(model, config, manifest)
-            metrics["input_contract"] = encoder_contract(config["model"], config["data"])
-            if config["downstream"]["mode"] != "scratch":
-                metrics["initialization"] = "pretrained_encoder_new_head"
-    metrics["training_protocol"] = _training_protocol(config)
+    with collective_phase(distributed, "classification initialization metadata"):
+        start = saved["epoch"] if saved else 0
+        history = copy.deepcopy(saved["history"]) if saved else []
+        best_loss, best_epoch = (saved["best_loss"], saved["best_epoch"]) if saved else (math.inf, 0)
+        best_payload = copy.deepcopy(saved["best_checkpoint"]) if saved else None
+        diagnostics = copy.deepcopy(saved["diagnostics"]) if saved else {
+            "scope": "all selected rows once: first train epoch, final validation and test"}
+        first_train = copy.deepcopy(saved["first_train"]) if saved else None
+        metrics = _base_metrics(config, manifest, preflight, device, training_selection=training_selection)
+        if saved:
+            metrics.update(copy.deepcopy(saved["initial_metadata"]))
+        else:
+            metrics.update(initialization="random_from_scratch", initial_state_sha256=_initial_state_digest(model))
+            if config.get("downstream"):
+                metrics["downstream"] = _downstream_metadata(model, config, manifest)
+                metrics["input_contract"] = encoder_contract(config["model"], config["data"])
+                if config["downstream"]["mode"] != "scratch":
+                    metrics["initialization"] = "pretrained_encoder_new_head"
+        metrics["training_protocol"] = _training_protocol(config)
+
+    if distributed:
+        metrics["distributed"] = ddp_metadata
+        diagnostics["scope"] = "processed train rows in epoch 1 (tails reported), full final validation/test"
+    training_model = wrap_model(model, distributed)
+    if distributed:
+        if saved:
+            _restore_rng(saved["rng_by_rank"][distributed.rank], device, loaders)
+        else:
+            torch.manual_seed(seed + distributed.rank)
 
     def commit_epoch(epoch):
         # last_checkpoint is the authoritative atomic commit. It contains a recoverable
@@ -865,6 +955,7 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                             training_run=metrics["training_run"])
         if training_selection is not None:
             best_payload["downstream_training"] = training_selection
+        rng_fields = checkpoint_rng(distributed, device, loaders)
         last = {"kind": "flowyforge.classification_resume", "version": 1, "epoch": epoch,
                 "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
                 "optimizer_parameters": [n for n, p in model.named_parameters() if p.requires_grad],
@@ -873,26 +964,32 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                 "initial_metadata": {k: metrics[k] for k in ("initialization", "initial_state_sha256", "downstream", "input_contract", "downstream_training") if k in metrics},
                 "config": config, "protocol": _resume_protocol(config), "input_contract": _classification_contract(config),
                 "dataset_manifest_sha256": _manifest_digest(manifest), "partition_sha256": manifest.get("partition_sha256"),
-                "source_sha256": source_hashes, "rng": _rng_state(device, loaders),
+                "source_sha256": source_hashes, **rng_fields,
                 "runtime": runtime, "training_run": metrics["training_run"]}
+        if distributed:
+            last["distributed"] = ddp_metadata
+            best_payload["distributed"] = ddp_metadata
         last["state_sha256"] = state_digest(last)
-        _save_checkpoint(output / "last_checkpoint.pt", last)
-        _save_checkpoint(output / "checkpoint.pt", best_payload)
-        _write_json(output / "history.json", history)
+        with collective_phase(distributed, "classification epoch output"):
+            if is_main(distributed):
+                _save_checkpoint(output / "last_checkpoint.pt", last)
+                _save_checkpoint(output / "checkpoint.pt", best_payload)
+                _write_json(output / "history.json", history)
 
     for epoch in range(start + 1, settings["epochs"] + 1):
         started = time.monotonic()
         loaders["train"].dataset.set_epoch(epoch)
-        train = _run_epoch(model, loaders["train"], device, manifest["label_map"], optimizer=optimizer,
+        train = _run_epoch(training_model, loaders["train"], device, manifest["label_map"], optimizer=optimizer,
                            gradient_clip_norm=settings["gradient_clip_norm"], log_every_batches=settings["log_every_batches"],
-                           description=f"epoch {epoch} train", diagnostics=diagnostics if epoch == 1 else None)
+                           description=f"epoch {epoch} train", diagnostics=diagnostics if epoch == 1 else None,
+                           distributed=distributed, max_discard_fraction=config.get("distributed", {}).get("max_discard_fraction", .1))
         if first_train is None:
             first_train = train
         validation = _run_epoch(model, loaders["validation"], device, manifest["label_map"],
-                                log_every_batches=settings["log_every_batches"], description=f"epoch {epoch} validation")
+                                log_every_batches=settings["log_every_batches"], description=f"epoch {epoch} validation", distributed=distributed)
         if model.freeze_encoder and _initial_state_digest(model.encoder) != metrics["downstream"]["initial_encoder_sha256"]:
             raise ValueError("Linear probe changed its frozen encoder during training.")
-        history.append({"epoch": epoch, "train_loss": train["loss"], "train_accuracy": train["accuracy"],
+        history.append({**({"distributed_counts": train["distributed_counts"]} if distributed else {}), "epoch": epoch, "train_loss": train["loss"], "train_accuracy": train["accuracy"],
                         "train_num_events": train["num_events"], "train_duration_seconds": train["duration_seconds"],
                         "train_events_per_second": train["events_per_second"], "validation": validation,
                         "duration_seconds": time.monotonic() - started})
@@ -912,10 +1009,19 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
                         **{key: metrics[key] for key in ("initialization", "initial_state_sha256", "training_protocol")},
                         "dataset_manifest_sha256": metrics["dataset_manifest_sha256"],
                         "collection_feature_dims": collection_feature_dims(default_collection_specs(config["data"]["collection_limits"]))}
+        if distributed:
+            history = gather(distributed, history)[0]
+            first_train = gather(distributed, first_train)[0]
         commit_epoch(epoch)
 
     if start == settings["epochs"]:
         commit_epoch(start)  # Retry interrupted final evaluation with no optimizer updates.
+    if distributed:
+        # All collective writes finished. Peers exit before lengthy rank-zero scoring.
+        distributed.close()
+        if not distributed.is_main:
+            return metrics
+        loaders["validation"] = _loader(manifest, config, "validation")
     model.load_state_dict(best_payload["model_state_dict"], strict=True)
     metrics.update(history=history, best_epoch=best_epoch, best_validation_loss=best_loss,
                    performance=_performance(history), diagnostics=diagnostics)
@@ -924,11 +1030,34 @@ def run_classification(config: dict[str, Any], *, inspect_only: bool = False, re
     loaders["test"] = _loader(manifest, config, "test")
     for split in ("validation", "test"):
         metrics[split] = _evaluate_split(model, loaders[split], device, manifest, config, split, output, metrics)
-    _record_split_counts(metrics, first_train)
+    if distributed:
+        metrics["training_observed"] = first_train
+        metrics["warnings"].append("DDP train counts describe processed rows; see per-epoch discarded tails.")
+        _record_split_counts(metrics)  # Final validation/test must still cover every selected event.
+        metrics["split_sizes"]["train"] = first_train["num_events"]
+        metrics["split_class_counts"]["train"] = {name: int(sum(first_train["confusion_matrix"][label]))
+                                                  for name, label in manifest["label_map"].items()}
+    else:
+        _record_split_counts(metrics, first_train)
     _finish_diagnostics(diagnostics)
     _write_json(output / "metrics.json", metrics)
     write_classification_report(metrics, output)
     return metrics
+
+
+def run_classification(config, *, inspect_only=False, resume=None, record_statistics=False):
+    options = distributed_options(config.get("distributed"))
+    with initialize_distributed(options, device=config["training"]["device"] if options["enabled"] else "cpu") as context:
+        distributed = context if options["enabled"] else None
+        statistics = nullcontext()
+        if record_statistics and context.is_main:
+            from flowyforge.training.run_statistics import computation_statistics
+            statistics = computation_statistics(Path(config["output_dir"]),
+                stage="inspect" if inspect_only else "train", resume=resume,
+                device=context.device if distributed else resolve_device("cpu" if inspect_only else config["training"]["device"]),
+                num_workers=config["training"]["num_workers"])
+        with statistics:
+            return _run_classification(config, inspect_only=inspect_only, resume=resume, distributed=distributed)
 
 
 def evaluate_run(checkpoint_path: str | Path, *, output_dir: str | Path,
@@ -975,7 +1104,7 @@ def evaluate_run(checkpoint_path: str | Path, *, output_dir: str | Path,
     metrics = _base_metrics(config, manifest, preflight, resolved_device)
     _check_training_subset(checkpoint.get("downstream_training"), metrics.get("downstream_training"))
     metrics.update({key: checkpoint.get(key) for key in ("initialization", "initial_state_sha256", "training_protocol")})
-    metrics.update({key: checkpoint[key] for key in ("downstream", "input_contract", "best_validation_loss", "training_run") if key in checkpoint})
+    metrics.update({key: checkpoint[key] for key in ("downstream", "input_contract", "best_validation_loss", "training_run", "distributed") if key in checkpoint})
     metrics["checkpoint_sha256"] = sha256_file(checkpoint_path)
     history_path = checkpoint_path.parent / "history.json"
     metrics.update(best_epoch=checkpoint["best_epoch"], history=json.loads(history_path.read_text()) if history_path.exists() else [],

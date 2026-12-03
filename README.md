@@ -1116,9 +1116,9 @@ estimatore costante possibile per una Huber. Un piccolo smoke può restare peggi
 della costante: non è un risultato scientifico di transfer. Non viene valutato
 il test downstream e non viene generato un report ROC per questo task.
 
-### Masked pretraining DDP opzionale
+### DDP opzionale: pretraining e classificazione/downstream
 
-Il solo YAML di pretraining accetta questa sezione top-level. Ometterla mantiene
+I YAML di pretraining e classificazione accettano la stessa sezione top-level. Ometterla mantiene
 il training single-process e la compatibilità con i checkpoint precedenti:
 
 ```yaml
@@ -1128,7 +1128,7 @@ distributed:
   max_discard_fraction: 0.10     # frazione massima di eventi train scartati per epoca
 ```
 
-Per abilitare DDP, impostare `enabled: true` nel proprio YAML di pretraining,
+Per abilitare DDP, impostare `enabled: true` nel proprio YAML del run,
 mantenendo sorgente, manifest delle partizioni, vista e impostazioni scientifiche.
 `training.batch_size` e `training.num_workers` sono **per rank**. Il batch globale
 è la somma dei batch locali; non vengono aggiunti eventi per completarlo.
@@ -1157,8 +1157,9 @@ Per L1T usare `--view L1T` e una directory distinta, ad esempio
 Se il rendezvous locale dipende da un hostname non risolvibile, sostituire
 `--standalone` con `--nnodes=1 --master-addr=127.0.0.1 --master-port=29500`,
 scegliendo una porta libera. Su Slurm eseguire un launcher torchrun per nodo,
-con le GPU già allocate; `scripts/slurm/run.sbatch` mantiene la propria gestione
-di esperimenti indipendenti e **non abilita automaticamente DDP**.
+con le GPU già allocate. `scripts/slurm/run.sbatch` legge `distributed.enabled`
+dal YAML e seleziona automaticamente il percorso single-process o torchrun,
+anche multi-nodo; gli elementi dell’array restano esperimenti indipendenti.
 
 Il runtime controlla `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR` e
 `MASTER_PORT`; seleziona la GPU tramite `LOCAL_RANK`, senza cambiare
@@ -1167,6 +1168,38 @@ invece di creare trainer indipendenti sulla stessa directory. MPS distribuito
 non è supportato. Le operazioni collettive hanno timeout di 120 secondi:
 un errore locale di preparazione/lettura viene propagato ai peer; la perdita
 di un processo richiede il rilancio del job, non un recupero elastico.
+
+**Downstream.** Il medesimo runner supporta `scratch`, `linear_probe`, `finetune`
+e il classificatore legacy. La cross-entropy locale viene pesata con
+`world_size * eventi_locali / eventi_globali` prima del backward; loss di epoca e
+confusion matrix sono aggregate globalmente. Accuracy, macro-F1 e metriche per
+classe derivano dalla confusion matrix globale. In linear probe l'encoder resta
+congelato e in `eval()`, anche quando il wrapper DDP entra in training. In
+fine-tuning si sincronizzano encoder e testa. L'optimizer, il clipping, la testa,
+le feature e la selezione sulla validation restano quelli del runner esistente.
+
+`--max-train-events-downstream N` seleziona al massimo N eventi **per classe
+nell'intero train**, prima di distribuirli fra rank e worker. Validation e test
+non sono ridotti. Per confronti scratch/probe/fine-tuning mantenere uguali world
+size, batch per rank, worker, cap, seed e protocollo. Il comparatore verifica
+anche i metadati distribuiti: un batch per rank uguale non implica lo stesso
+batch globale se cambia il numero di rank.
+
+Dopo il training, solo il rank zero valuta il checkpoint migliore sull'intera
+validation e sull'intero test, senza sharding. Il gruppo viene prima chiuso,
+quindi i peer non attendono collettive durante scoring e plotting. Sono conservati
+score Parquet, ID, ROC, report, checkpoint e comandi di confronto. Non usare il
+test finale per scegliere il numero di epoche o altri iperparametri.
+`training_observed` e `history[*].distributed_counts` descrivono gli eventi
+train effettivamente elaborati e quelli omessi; i conteggi finali validation/test
+sono verificati contro i manifest completi.
+
+Per classificazione il best `checkpoint.pt` mantiene formato legacy 1 o downstream
+2; il resume usa `last_checkpoint.pt` versione 1, con metadati DDP e RNG per rank.
+Per pretraining il resume resta `checkpoint.pt` versione 1. Non scambiare i due
+file. In entrambi i casi `--epochs` è l'orizzonte totale e la ripresa richiede lo
+stesso world size, sharding, batch, worker e protocollo. L'encoder del fine-tuning
+riparte dai pesi downstream salvati, non dall'export pretrained originale.
 
 **Sharding e code.** `StreamingDataset` conserva il percorso single-process.
 Con W rank, per ogni processo fisico di M righe il rank r possiede
@@ -1246,6 +1279,33 @@ Suite completa non eseguita in questo passo; CUDA/NCCL e cluster non verificati.
 Warning residui: deprecazioni Matplotlib/Pillow. Ogni esecuzione distribuita e ogni
 resume vanno avviati con un nuovo launcher torchrun, senza reinizializzare gruppi
 in sequenza nello stesso processo Python.
+
+### Preset Perceiver Large
+
+`configs/models/foundation_large.yaml` usa embedding/output 512, 64 latenti,
+8 teste, 4 blocchi latenti e FF multiplier 4. Collections, feature e limiti degli
+oggetti sono identici al preset Tiny. `model.name: foundation_tiny` resta il nome
+della famiglia registrata: **large è un preset di dimensioni**, non una nuova
+classe o un nuovo formato di checkpoint. Per trasferire l'encoder, scegliere lo
+stesso preset anche nel downstream; i controlli del contratto restano rigorosi.
+
+Conteggi esatti con tutte le collections del preset, indicatori di masking e
+`pretraining.decoder_hidden_dim: 64` (default), uguali per FullReco e L1T:
+
+| Componente | Parametri |
+| --- | ---: |
+| ObjectTokenizer + Perceiver (encoder trasferibile) | 16.094.208 |
+| Decoder di ricostruzione per collection | 328.390 |
+| Totale masked pretraining | 16.422.598 |
+| Testa downstream lineare binaria | 1.026 |
+| Totale downstream con encoder trasferibile | 16.095.234 |
+| Allenabili nel linear probe binario | 1.026 |
+
+Modificare collections o dimensione del decoder cambia questi conteggi. DDP
+replica il modello su ogni GPU: non divide la memoria del modello fra GPU.
+Usare `--model-config configs/models/foundation_large.yaml` con entrambi i runner
+oppure impostare `model_config: ../models/foundation_large.yaml` nel YAML del run.
+Non è stata misurata la memoria/velocità del preset su GPU reali.
 
 ### Checkpoint, ripresa e caricamento nel classificatore
 
@@ -2006,7 +2066,7 @@ La scansione iniziale dei footer interessa comunque tutti i file selezionati.
 Due script Bash commentati riusano i runner esistenti:
 
 - [`scripts/slurm/run.sbatch`](scripts/slurm/run.sbatch): training/ispezione,
-  singola vista o array FullReco/L1T, su CPU o una GPU CUDA per job.
+  singola vista o array FullReco/L1T, su CPU, GPU singola o DDP multi-GPU/multi-nodo.
 - [`scripts/slurm/status.sh`](scripts/slurm/status.sh): stato, accounting e
   snapshot testuale dei controlli, anche dopo la fine del job.
 
@@ -2121,7 +2181,7 @@ sbatch --partition=bare-metal-nodes --array=0-1%1 \
   --python "/percorso con spazi/venv/bin/python"
 ```
 
-I default nello script sono **1 nodo, 1 task, 6 CPU, 16 GiB RAM, 1 ora**, una
+I default nello script sono **1 nodo, 1 task, 6 CPU, 16 GiB RAM, 24 ore**, una
 sola vista FullReco e nessuna GPU. Sono valori iniziali modificabili tramite
 `sbatch`, non una stima validata del pilot. RAM (`--mem`) e memoria GPU sono
 risorse diverse. `cuda` richiede anche `--gres=gpu:1`; se il sito impone un tipo,
@@ -2133,22 +2193,133 @@ usare `--gres=gpu:TIPO:1` con il nome restituito da `sinfo`.
 | `--array=1%1` | Solo L1T |
 | `--array=0-1%2` | Due training indipendenti, al massimo due contemporanei |
 | `--array=0-1%1` | Le due viste in sequenza, con un solo job attivo |
-| `--cpus-per-task=N` | CPU assegnate a ciascun elemento; deve coprire almeno `training.cpu_threads + num_workers` |
+| `--cpus-per-task=N` | CPU assegnate a ciascun elemento; deve coprire almeno `processi_locali * (training.cpu_threads + num_workers)` |
 | `training.cpu_threads` nel YAML | Thread Torch effettivi; aumentare solo `OMP_NUM_THREADS` non sostituisce questo valore |
 | `--num-workers N` dopo gli argomenti dello script | Worker del DataLoader, non processi di training distribuito |
 | `--time=HH:MM:SS`, `--mem=32G` | Limite wall-clock e RAM per singolo job |
 | `--dependency=afterok:JOBID` | Attende il completamento positivo del job/array precedente |
 | `FLOWYFORGE_RESUME=1` | Ripresa esplicita dal checkpoint nella stessa directory della vista |
 
-Ogni elemento esegue **un solo trainer su un solo device** tramite `srun`.
-Il parallelismo implementato è fra esperimenti/vista e nella lettura dei batch;
-non esiste ancora un loop di training DDP fra GPU/nodi (solo le utility runtime
-e sharding descritte sopra). Non dividere i
+Con DDP disabilitato ogni elemento esegue **un solo trainer su un solo device**
+tramite `srun`. Con DDP abilitato ogni elemento usa tutti i nodi/GPU della sua
+allocazione per un unico modello. Non dividere i
 processi fisici o ricreare gli split per ogni job: riusare gli stessi Parquet e
 manifest. L'array mantiene invariati eventi e protocollo del YAML e cambia vista
 e directory (`OUTPUT_ROOT/fullreco`, `OUTPUT_ROOT/l1t`). Per ulteriori esperimenti,
 seed o modalità usare altre sottomissioni e **OUTPUT_ROOT distinti**. Gli indici
 di array diversi da 0/1 vengono rifiutati.
+
+#### DDP su TERABIT: uno o più nodi
+
+Prima del submit, aggiungere ai YAML **esistenti** dei run che si intendono
+eseguire in DDP (pretraining o downstream):
+
+```yaml
+distributed: {enabled: true, backend: auto, max_discard_fraction: 0.10}
+```
+
+Rimuovere la sezione o impostare `enabled: false` per i precedenti comandi a una
+GPU. Non vengono creati nuovi YAML duplicati. I seguenti comandi assumono dati,
+manifest, repository e venv su percorsi condivisi identici su tutti i nodi e GPU
+allocate uniformemente. Quattro GPU per nodo è un **esempio di richiesta**, non
+una verifica della disponibilità/hardware o della quota CNAF.
+
+```bash
+mkdir -p outputs/slurm_logs
+
+# Un nodo, quattro GPU: una sola istanza srun/torchrun per nodo.
+sbatch --account=kamiknows --qos=kamiknows --partition=bare-metal-GPU \
+  --nodes=1 --ntasks=1 --ntasks-per-node=1 --gpus-per-node=4 \
+  --cpus-per-task=24 --mem=64G --array=0-1%1 \
+  scripts/slurm/run.sbatch pretraining configs/runs/collide_pretraining.yaml \
+  outputs/terabit/pretraining_ddp cuda --python /percorso/venv/bin/python \
+  --model-config configs/models/foundation_large.yaml
+
+# Due nodi, quattro GPU ciascuno: otto rank globali, un solo modello per vista.
+sbatch --account=kamiknows --qos=kamiknows --partition=bare-metal-GPU \
+  --nodes=2 --ntasks=2 --ntasks-per-node=1 --gpus-per-node=4 \
+  --cpus-per-task=24 --mem=64G --array=0-1%1 \
+  scripts/slurm/run.sbatch pretraining configs/runs/collide_pretraining.yaml \
+  outputs/terabit/pretraining_ddp_2nodes cuda --python /percorso/venv/bin/python \
+  --model-config configs/models/foundation_large.yaml
+
+# Stesso launcher per i tre modi downstream; output indipendenti.
+for mode in scratch linear_probe finetune; do
+  encoder=()
+  if [[ $mode != scratch ]]; then
+    encoder=(--encoder-checkpoint 'outputs/terabit/pretraining_ddp_2nodes/{view}/encoder.pt')
+  fi
+  sbatch --account=kamiknows --qos=kamiknows --partition=bare-metal-GPU \
+    --nodes=2 --ntasks=2 --ntasks-per-node=1 --gpus-per-node=4 \
+    --cpus-per-task=24 --mem=64G --array=0-1%1 \
+    scripts/slurm/run.sbatch classification configs/runs/collide_downstream.yaml \
+    "outputs/terabit/downstream_ddp_${mode}" cuda --python /percorso/venv/bin/python \
+    --model-config configs/models/foundation_large.yaml --downstream-mode "$mode" \
+    "${encoder[@]}"
+done
+
+# Resume fine-tuning: stessi nodi, GPU, configurazione, vista e directory.
+FLOWYFORGE_RESUME=1 sbatch --account=kamiknows --qos=kamiknows \
+  --partition=bare-metal-GPU --nodes=2 --ntasks=2 --ntasks-per-node=1 \
+  --gpus-per-node=4 --cpus-per-task=24 --mem=64G --array=0-1%1 \
+  scripts/slurm/run.sbatch classification configs/runs/collide_downstream.yaml \
+  outputs/terabit/downstream_ddp_finetune cuda --python /percorso/venv/bin/python \
+  --model-config configs/models/foundation_large.yaml --downstream-mode finetune \
+  --encoder-checkpoint 'outputs/terabit/pretraining_ddp_2nodes/{view}/encoder.pt' --epochs 30
+```
+
+Eseguire downstream dopo il completamento del pretraining; in alternativa usare
+le dipendenze Slurm descritte sotto. Per linear probe il comando di resume cambia
+solo modalità e directory in `linear_probe`. `--out_run_flag SUFFIX` resta un
+suffisso della directory della vista, identico anche in ripresa. Nessun parametro
+DDP modifica gli split o abbina gli eventi fra le viste.
+
+Lo script legge `distributed.enabled`, verifica un task per nodo, il numero di
+GPU e il budget CPU, ricava il master dal primo hostname di
+`SLURM_JOB_NODELIST` tramite `scontrol show hostnames`, quindi avvia con `srun`
+**un agente torchrun per nodo**. Ogni agente controlla la visibilità CUDA e la
+propria allocazione prima di lanciare un worker per GPU. Sono usati c10d,
+`--nnodes=N`, `--nproc-per-node=G`, `--max-restarts=0`, un ID comune derivato da
+job/array/restart e `MASTER_HOST:PORT`. Nessun `--standalone` o `--node-rank`
+nel percorso multi-nodo; `RANK/WORLD_SIZE/LOCAL_RANK` provengono da torchrun.
+La ripresa è un nuovo submit esplicito, non un restart elastico.
+
+La porta di default deriva da un hash dell'identità del job nell'intervallo
+15000–54999, riducendo collisioni fra array/job. Non è una prenotazione della
+porta: usare `--rdzv-port 29517` (priorità massima) oppure
+`FLOWYFORGE_RDZV_PORT=29517` se il sito richiede una porta specifica/libera.
+Porta, hostname, ID, interprete e comando completo sono nel log `run.txt`.
+Lo step usa `--kill-on-bad-exit=1`; il codice d'errore del processo resta quello
+restituito dal wrapper e registrato da Slurm. I precedenti file `.out`, `.err`,
+`run.txt` e `status.sh` restano disponibili. Le statistiche computazionali Python
+riguardano rank zero; usare `sacct/sstat` per l'accounting dell'intero job.
+
+Per prove CPU sotto Slurm, `FLOWYFORGE_NPROC_PER_NODE=2` imposta due processi
+Gloo locali quando il device è `cpu`; dimensionare anche le CPU per nodo.
+Con CUDA il numero di processi deriva dall'allocazione GPU, non da questa variabile.
+
+**Diagnostica NCCL/rendezvous:** verificare che master e porta siano raggiungibili
+fra i nodi, che i percorsi condivisi e le versioni PyTorch/CUDA coincidano e che
+ogni agente veda esattamente le GPU assegnate. Non impostare manualmente
+`CUDA_VISIBLE_DEVICES` né richiedere un task Slurm per GPU in questo wrapper.
+`NCCL_DEBUG=INFO` e `TORCH_DISTRIBUTED_DEBUG=DETAIL` aggiungono log utili; eventuali
+`NCCL_SOCKET_IFNAME`/`GLOO_SOCKET_IFNAME` vanno scelti sulle interfacce effettive del
+sito, senza indovinarne i nomi. Non disabilitare automaticamente InfiniBand.
+I timeout indicano spesso un errore precedente su un altro rank: controllare
+prima tutti gli `.err` e `sacct`. Riferimenti ufficiali:
+[torchrun](https://docs.pytorch.org/docs/2.7/elastic/run.html),
+[srun](https://slurm.schedmd.com/srun.html).
+
+Verifica del passo 3 (3 dicembre 2026): `python3 -m pytest tests/ -q` →
+**282 test passati in 275,41 s**, inclusi Gloo a due rank per pretraining e tutti i
+modi downstream/legacy, resume, equivalenza del gradiente con batch globale,
+encoder congelato, scoring finale e topologie Slurm simulate. Anche
+`bash -n scripts/slurm/run.sbatch` è passato. Restano 584 warning di deprecazione
+Matplotlib/Pillow, senza errori.
+
+Il percorso multi-nodo è implementato e testato con comandi/ambienti Slurm
+simulati. **Non è stato eseguito training reale multi-nodo o CUDA/NCCL**: restano
+da validare rete, rendezvous, binding GPU, memoria e prestazioni su TERABIT.
 
 Opzioni del runner inoltrate: `--epochs`, `--batch-size`, `--num-workers`,
 `--seed`, `--partition-manifest`, `--data-root`, `--mode`, `--model-config`,
@@ -2325,8 +2496,8 @@ i manifest legacy versione 1 conservano i percorsi originali.
 
 Il best `checkpoint.pt` supervisionato rimane per inferenza/valutazione;
 `last_checkpoint.pt` serve al resume. Il pretraining mantiene il proprio checkpoint
-riprendibile, come descritto sopra. Training su
-un singolo device, niente DDP o pesi fisici; split per riga, senza deduplicazione
+riprendibile, come descritto sopra. Training single-process o DDP opzionale,
+senza pesi fisici; split per riga, senza deduplicazione
 di eventi fisici tra file. Accuracy/F1 su campioni piccoli non sono un benchmark.
 Schema, unità e prestazioni reali COLLIDE-V2 richiedono una validazione sul sito.
 

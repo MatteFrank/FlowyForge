@@ -29,9 +29,11 @@ def cluster(tmp_path):
     # CPU CLI, without requesting cluster resources or launching other workers.
     srun = bin_dir / "srun"
     srun.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
-args = sys.argv[4:]
+args = sys.argv[1:]
+while args and args[0].startswith("--"):
+    args = args[1:]
 with open(os.environ["CAPTURE"], "w") as f:
-    json.dump({"args": args, "omp": os.environ["OMP_NUM_THREADS"]}, f)
+    json.dump({"args": args, "slurm": sys.argv[1:len(sys.argv)-len(args)], "omp": os.environ["OMP_NUM_THREADS"]}, f)
 if os.environ.get("EXECUTE") == "1":
     os.execv(args[0], args)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -213,3 +215,79 @@ def test_status_saves_queries_and_does_not_hide_failed_job(cluster, tmp_path):
     assert "TIMEOUT 0:15" in content and "NOT mean success" in content
     assert "sacct" in content and "sstat" in content and "MaxRSS" in content
     assert "-X" not in content
+
+
+@pytest.fixture
+def gpu_cluster(cluster, tmp_path):
+    # Mock only hardware discovery; use real YAML/runtime option parsing.
+    fake = tmp_path / "fake-python-hardware"
+    fake.mkdir()
+    (fake / "sitecustomize.py").write_text("import os, torch\n"
+        "torch.cuda.is_available = lambda: int(os.environ.get('FAKE_GPUS', '0')) > 0\n"
+        "torch.cuda.device_count = lambda: int(os.environ.get('FAKE_GPUS', '0'))\n")
+    cluster[2]["PYTHONPATH"] = str(fake) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    cluster[2].update(FAKE_GPUS="4", SLURM_GPUS_PER_NODE="4", SLURM_GPUS_ON_NODE="4",
+                      SLURM_JOB_NODELIST="gpu[01-02]")
+    scontrol = cluster[3] / "scontrol"
+    scontrol.write_text("#!/bin/bash\nprintf 'gpu01\n'\nif [[ ${SLURM_JOB_NUM_NODES:-1} == 2 ]]; then printf 'gpu02\n'; fi\n")
+    scontrol.chmod(0o755)
+    return cluster
+
+
+@pytest.mark.parametrize("nodes,gpus,enabled", [(1, 1, False), (1, 4, True), (2, 4, True)])
+def test_gpu_ddp_topologies_and_rendezvous(gpu_cluster, nodes, gpus, enabled):
+    config, output, env, _ = gpu_cluster
+    raw = yaml.safe_load(config.read_text())
+    raw["distributed"] = {"enabled": enabled}
+    config.write_text(yaml.safe_dump(raw))
+    result = launch(gpu_cluster, "pretraining", device="cuda", extra=["--rdzv-port", "29931"],
+        SLURM_JOB_NUM_NODES=str(nodes), SLURM_NTASKS=str(nodes), SLURM_NTASKS_PER_NODE="1",
+        SLURM_TASKS_PER_NODE="1" if nodes == 1 else "1(x2)", FAKE_GPUS=str(gpus),
+        SLURM_GPUS_PER_NODE=str(gpus), SLURM_GPUS_ON_NODE=str(gpus))
+    assert result.returncode == 0, result.stdout + result.stderr
+    saved = json.loads(Path(env["CAPTURE"]).read_text())
+    args = saved["args"]
+    if enabled:
+        assert f"--nnodes={nodes}" in args and "--nproc-per-node=4" in args
+        assert "--rdzv-backend=c10d" in args and "--rdzv-endpoint=gpu01:29931" in args
+        assert "--rdzv-id=flowyforge-123-123-0-0" in args
+        assert "--max-restarts=0" in args
+        assert "--standalone" not in args and not any("node-rank" in a for a in args)
+        assert f"--ntasks={nodes}" in saved["slurm"] and "--ntasks-per-node=1" in saved["slurm"]
+        assert "--kill-on-bad-exit=1" in saved["slurm"] and "--gpu-bind=none" in saved["slurm"]
+        assert args[1] == "-c" and "torch.cuda.device_count" in args[2]  # every node checks CUDA
+    else:
+        assert args[:3] == [sys.executable, "-u", "scripts/run_pretraining.py"]
+    assert "--rdzv-port" not in args
+
+
+@pytest.mark.parametrize("updates,error", [
+    ({"SLURM_NTASKS": "4"}, "one launcher task per node"),
+    ({"SLURM_JOB_NUM_NODES": "2", "SLURM_NTASKS": "2", "SLURM_TASKS_PER_NODE": "2,0"}, "one launcher task per node"),
+    ({"SLURM_GPUS_PER_NODE": "2"}, "Visible CUDA"),
+    ({"SLURM_GPUS_PER_TASK": "1"}, "GPU binding"),
+    ({"FAKE_GPUS": "0"}, "Visible CUDA"),
+    ({"SLURM_CPUS_PER_TASK": "3"}, "cpus-per-task"),
+    ({"FLOWYFORGE_RDZV_PORT": "70000"}, "Rendezvous port"),
+])
+def test_invalid_ddp_topologies_fail_before_srun(gpu_cluster, updates, error):
+    raw = yaml.safe_load(gpu_cluster[0].read_text())
+    raw["distributed"] = {"enabled": True}
+    gpu_cluster[0].write_text(yaml.safe_dump(raw))
+    result = launch(gpu_cluster, device="cuda", **updates)
+    assert result.returncode != 0 and error in result.stderr
+    assert not Path(gpu_cluster[2]["CAPTURE"]).exists()
+
+
+def test_ddp_failure_exit_and_array_specific_port(gpu_cluster):
+    raw = yaml.safe_load(gpu_cluster[0].read_text())
+    raw["distributed"] = {"enabled": True}
+    gpu_cluster[0].write_text(yaml.safe_dump(raw))
+    ports, ids = [], []
+    for index in ("0", "1"):
+        result = launch(gpu_cluster, device="cuda", SLURM_ARRAY_TASK_ID=index, FAKE_EXIT="7")
+        assert result.returncode == 7
+        args = json.loads(Path(gpu_cluster[2]["CAPTURE"]).read_text())["args"]
+        ports.append(next(a for a in args if a.startswith("--rdzv-endpoint=")))
+        ids.append(next(a for a in args if a.startswith("--rdzv-id=")))
+    assert ports[0] != ports[1] and ids[0] != ids[1]

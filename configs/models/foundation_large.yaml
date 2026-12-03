@@ -1,0 +1,22 @@
+# Large capacity preset; the registered foundation_tiny family/serialization stays unchanged.
+# Approximately 16M masked-pretraining parameters with decoder_hidden_dim: 64.
+# Same collections, features and object limits as foundation_tiny.yaml.
+model:
+  name: foundation_tiny
+  embedding_dim: 512
+  num_latents: 64
+  num_heads: 8
+  num_layers: 4
+  ff_multiplier: 4
+  dropout: 0.1
+  output_dim: 512
+data:
+  collection_limits:
+    PUPPIPart: 128
+    JetPuppiAK4: 16
+    Electron: 8
+    MuonTight: 8
+    PhotonTight: 8
+    PUPPIMET: 1
+  eta_clip: 5.0
+  value_clip: 1000000.0

@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 
 def distributed_options(options=None):
-    """Validate the pretraining-only YAML section without changing shared config."""
+    """Validate the common optional distributed YAML section."""
     if options is None:
         options = {}
     if not isinstance(options, Mapping) or set(options) - {"enabled", "backend", "max_discard_fraction"}:
@@ -193,3 +193,53 @@ def synchronized_batches(loader, runtime, counts):
                     batch = next(iterator, None)
             return
         yield batch
+
+
+def is_main(runtime):
+    return runtime is None or runtime.is_main
+
+
+def checkpoint_metadata(runtime, options, *, optimization):
+    if runtime is None:
+        return None
+    return {"world_size": runtime.world_size, "backend": runtime.backend,
+            "device_type": runtime.device.type, "optimization": optimization,
+            "max_discard_fraction": distributed_options(options)["max_discard_fraction"]}
+
+
+def validate_resume_distributed(saved, metadata):
+    if saved is None:
+        return
+    if saved.get("distributed") != metadata:
+        raise ValueError("Incompatible distributed resume: world size/backend/optimization protocol changed.")
+    if metadata is not None and len(saved.get("rng_by_rank", [])) != metadata["world_size"]:
+        raise ValueError("Incomplete distributed checkpoint: per-rank RNG states are required.")
+
+
+def checkpoint_rng(runtime, device, loaders):
+    from flowyforge.training.checkpointing import _rng_state
+    states = gather(runtime, _rng_state(device, loaders, local_cuda_only=runtime is not None))
+    return {"rng": states[0], **({"rng_by_rank": states} if runtime is not None else {})}
+
+
+def wrap_model(model, runtime):
+    if runtime is None:
+        return model
+    from torch.nn.parallel import DistributedDataParallel
+    return DistributedDataParallel(model, find_unused_parameters=True, broadcast_buffers=False,
+        device_ids=[runtime.local_rank] if runtime.device.type == "cuda" else None)
+
+
+def reduce_epoch_counts(runtime, counts, max_discard_fraction):
+    ranks = gather(runtime, counts)
+    combined = {key: sum(rank[key] for rank in ranks) for key in counts}
+    combined["optimizer_steps"] = counts["optimizer_steps"]
+    combined["per_rank"] = ranks
+    available = combined["num_events"] + combined["discarded_events"]
+    fraction = combined["discarded_events"] / available if available else 0.
+    combined["discard_fraction"] = fraction
+    if fraction > max_discard_fraction:
+        raise ValueError(f"Distributed training imbalance: discarded {combined['discarded_events']}/{available} "
+                         f"events ({fraction:.3%}), exceeding max_discard_fraction={max_discard_fraction}. "
+                         "Epoch not saved; reduce batch size/workers/ranks or explicitly revise the tail tolerance.")
+    return combined

@@ -43,6 +43,9 @@ def main() -> int:
     from flowyforge.core.config import load_yaml
 
     try:
+        from flowyforge.training.distributed import launcher_environment
+        if args.stage not in {"train", "inspect"} and launcher_environment()[2] > 1:
+            raise ValueError("Only train/inspect support torchrun; use one process for evaluation/report/partitions/comparison.")
         if args.max_events_per_class is not None and args.stage != "partitions":
             raise ValueError("--max-events-per-class is only supported with --stage partitions; for downstream use --max-train-events-downstream.")
         if args.max_train_events_downstream is not None and args.stage not in {"train", "inspect"}:
@@ -120,13 +123,11 @@ def main() -> int:
                 print(f"Partitions: {target}; counts: {partitions['split_counts']}; SHA256: {partitions['sha256']}")
                 return 0
             output = Path(config["output_dir"])
-            from flowyforge.training.classification_run import resolve_device
-            from flowyforge.training.run_statistics import computation_statistics
-
-            with computation_statistics(output, stage=args.stage, resume=args.resume,
-                    device=resolve_device(config["training"]["device"] if args.stage == "train" else "cpu"),
-                    num_workers=config["training"]["num_workers"]):
-                metrics = run_classification(config, inspect_only=args.stage == "inspect", resume=args.resume)
+            metrics = run_classification(config, inspect_only=args.stage == "inspect", resume=args.resume,
+                                         record_statistics=True)
+            from flowyforge.training.distributed import launcher_environment
+            if launcher_environment()[0] != 0:
+                return 0
         if args.stage == "inspect":
             print(f"Preflight complete: {output / 'preflight.json'}")
         else:

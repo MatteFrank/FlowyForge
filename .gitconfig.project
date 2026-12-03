@@ -1,0 +1,21 @@
+[alias]
+    st = status
+    co = checkout
+    sw = switch
+    br = branch
+    ci = commit
+    unstage = restore --staged
+    last = log -1 --stat
+    lg = log --oneline --graph --decorate -15
+    ll = log --graph --pretty=format:'%h %ad %s [%an]' --date=short
+    df = diff
+    dfs = diff --staged
+
+[pull]
+    ff = only
+
+[fetch]
+    prune = true
+
+[init]
+    defaultBranch = main

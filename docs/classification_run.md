@@ -487,3 +487,67 @@ scelto sulla validation viene utilizzato per gli score finali di test.
 
 Comandi completi per entrambe le viste, opzioni e interpretazione nel
 [README](../README.md#downstream-transfer-scratch-linear-probe-e-fine-tuning).
+
+## Report downstream standalone (senza training o inferenza)
+
+`scripts/report_downstream.py` legge gli aggregati di un run completato e rileva
+`scratch`, `linear_probe` o `finetune` e la vista da `metrics.json`. Richiede la
+configurazione risolta incorporata nelle metriche e la history: confronta
+`history.json` con quella incorporata se entrambi sono presenti; gli output di
+`evaluate` possono usare la sola history incorporata. Controlla modalità/vista,
+epoca selezionata dalla validation e coerenza dei conteggi/metriche con le matrici
+di confusione. Non carica modelli, CUDA, score Parquet o dati COLLIDE.
+
+```bash
+python scripts/report_downstream.py --run-dir outputs/terabit/scratch/fullreco --output-dir outputs/terabit/scratch/fullreco_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/linear_probe/fullreco --output-dir outputs/terabit/linear_probe/fullreco_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/finetune/fullreco --output-dir outputs/terabit/finetune/fullreco_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/scratch/l1t --output-dir outputs/terabit/scratch/l1t_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/linear_probe/l1t --output-dir outputs/terabit/linear_probe/l1t_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/finetune/l1t --output-dir outputs/terabit/finetune/l1t_plot
+```
+
+Senza `--output-dir`, la destinazione è la directory sorella `<run-dir>_plot`.
+La destinazione non può coincidere con il run, contenerlo o esserne contenuta.
+`--overwrite` rigenera solo gli artefatti censiti in un precedente `report.json`
+dello stesso run, verificando gli hash: file estranei, file modificati manualmente
+e symlink sono protetti. Per conservare modifiche manuali usare un'altra directory.
+Generare il report dopo il completamento del run; evitare scritture concorrenti.
+
+Output:
+
+- `downstream_report.html`: HTML autonomo con immagini incorporate, tabelle,
+  configurazione e avvisi; si può condividere senza le directory delle figure.
+- `report.json`: schema del reporter v1, modalità/vista, copia delle metriche,
+  provenienza/configurazione/fingerprint registrati dal training, parametri
+  congelati e allenabili, disponibilità delle metriche, hash degli input e
+  inventario degli artefatti. I fingerprint di checkpoint/partizioni sono
+  riportati, **non verificati indipendentemente** contro i file originali.
+- `summary.csv` e `tables/`: riepilogo delle valutazioni, history, metriche per
+  classe, ROC e operating point disponibili. Un valore mancante resta null in
+  JSON, vuoto in CSV e indisponibile nell'HTML.
+- `plots/`: PNG e PDF di learning curves, ROC, matrici di confusione e metriche
+  per classe, usando il reporter esistente. Una metrica assente non viene inventata.
+
+Le metriche di training sono online; validation/test finali si riferiscono al
+checkpoint selezionato sulla validation. Il test non deve guidare tuning. Eventi
+non pesati e un singolo seed non stabiliscono significatività fisica/statistica;
+le softmax non sono probabilità fisiche calibrate. Un operating point con pochi
+background può restare indisponibile, mai sostituito da zero. Questo comando non
+aggiunge istogrammi degli score né diagnostiche degli oggetti: evita caricamenti
+integrali degli shard e non accetta `--max-events`/`--bins`.
+
+Per confrontare le tre modalità usare il comparatore **esistente**, separatamente
+per vista: verifica identità degli eventi, split, input contract, subset di
+training e protocollo; i soli report individuali non certificano comparabilità.
+
+```bash
+python scripts/run_classification.py --stage compare-transfer --run-dir outputs/terabit/scratch/fullreco --run-dir outputs/terabit/linear_probe/fullreco --run-dir outputs/terabit/finetune/fullreco --output-dir outputs/terabit/comparison/fullreco
+python scripts/run_classification.py --stage compare-transfer --run-dir outputs/terabit/scratch/l1t --run-dir outputs/terabit/linear_probe/l1t --run-dir outputs/terabit/finetune/l1t --output-dir outputs/terabit/comparison/l1t
+```
+
+Il confronto richiede gli artefatti originali verificabili (checkpoint, manifest
+e score), a differenza dei report standalone basati sui soli aggregati. Produce
+`comparison.html`, tabelle, ROC comparative e learning curves. Il comando legacy
+`run_classification.py --stage report` rimane disponibile con il comportamento
+precedente nella directory del run.

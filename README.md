@@ -1988,6 +1988,45 @@ Per ripetere gli 8 casi downstream:
 python3 -m pytest tests/test_downstream_transfer.py -k 'subsampl or cli_modes or independently_valid_but_different_experiments' -q
 ```
 
+### Report downstream standalone
+
+Per rigenerare figure e tabelle dai run salvati, senza training, inferenza, GPU o
+lettura dei Parquet COLLIDE:
+
+```bash
+python scripts/report_downstream.py --run-dir outputs/terabit/scratch/fullreco --output-dir outputs/terabit/scratch/fullreco_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/linear_probe/fullreco --output-dir outputs/terabit/linear_probe/fullreco_plot
+python scripts/report_downstream.py --run-dir outputs/terabit/finetune/fullreco --output-dir outputs/terabit/finetune/fullreco_plot
+```
+
+Per L1T sostituire `fullreco` con `l1t` nei percorsi di ciascun comando. Modalità e
+vista sono rilevate dalle metriche salvate. Senza `--output-dir` viene creata la
+directory sorella `<run-dir>_plot`; il run originale resta intatto. `--overwrite`
+è ammesso solo per artefatti censiti dal reporter e non modificati manualmente.
+
+Output: `downstream_report.html` autonomo, `report.json` con metriche/provenienza,
+`summary.csv`, tabelle CSV in `tables/` e figure PNG/PDF in `plots/`. Si riusano
+learning curves, ROC, confusion matrix e metriche per classe già implementate.
+Gli aggregati persistiti restano invariati; metriche mancanti e operating point
+insufficienti rimangono indisponibili. Il training è misurato online, validation e
+test finali sul checkpoint selezionato dalla validation. Softmax non calibrate,
+eventi non pesati e un singolo seed limitano l'interpretazione scientifica.
+Non vengono caricati score o checkpoint: nessuna nuova inferenza/diagnostica degli
+oggetti e nessuna verifica indipendente dei fingerprint dichiarati dal training.
+
+Il confronto mantiene il comando e i controlli scientifici esistenti:
+
+```bash
+python scripts/run_classification.py --stage compare-transfer --run-dir outputs/terabit/scratch/fullreco --run-dir outputs/terabit/linear_probe/fullreco --run-dir outputs/terabit/finetune/fullreco --output-dir outputs/terabit/comparison/fullreco
+python scripts/run_classification.py --stage compare-transfer --run-dir outputs/terabit/scratch/l1t --run-dir outputs/terabit/linear_probe/l1t --run-dir outputs/terabit/finetune/l1t --output-dir outputs/terabit/comparison/l1t
+```
+
+Il confronto richiede gli artefatti originali, verifica eventi/split/contratti e
+produce `comparison.html`, ROC comparative e learning curves. Vedere la
+[procedura tecnica](docs/classification_run.md#report-downstream-standalone-senza-training-o-inferenza)
+per input richiesti, tutti i comandi FullReco/L1T, sicurezza dell'overwrite e limiti.
+Il precedente `--stage report` continua a funzionare come prima.
+
 ### Verifiche downstream effettivamente eseguite
 
 Il 12 novembre 2026 sono stati eseguiti smoke CLI **solo su CPU e dati sintetici**,

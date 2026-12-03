@@ -550,11 +550,14 @@ def _flatten(value: Any, prefix: str = "") -> list[dict[str, Any]]:
     return [{"quantity": prefix, "value": value}]
 
 
-def write_classification_report(metrics: dict[str, Any], output_dir: str | Path) -> Path:
+def write_classification_report(metrics: dict[str, Any], output_dir: str | Path, *,
+                                preserve_saved_metrics: bool = False) -> Path:
     """Write CSV, PNG/PDF figures and self-contained report.html; return its path.
 
     Optional inputs: history, train/validation/test, split_class_counts,
     diagnostics, preflight, warnings, config. No event predictions are required.
+    Standalone reporting preserves even explicitly unavailable saved metrics;
+    the default retains the historical confusion-matrix enrichment.
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -578,7 +581,9 @@ def write_classification_report(metrics: dict[str, Any], output_dir: str | Path)
 
     def save(fig: Figure, stem: str, title: str) -> None:
         fig.savefig(plots_dir / f"{stem}.png", dpi=170, facecolor="white")
-        fig.savefig(plots_dir / f"{stem}.pdf", facecolor="white")
+        # Standalone exports are reproducible, including PDF metadata timestamps.
+        options = {"metadata": {"CreationDate": None, "ModDate": None}} if preserve_saved_metrics else {}
+        fig.savefig(plots_dir / f"{stem}.pdf", facecolor="white", **options)
         figures.append((title, plots_dir / f"{stem}.png"))
         fig.clear()
 
@@ -625,7 +630,7 @@ def write_classification_report(metrics: dict[str, Any], output_dir: str | Path)
                 continue
             result = dict(result)
             matrix = result.get("confusion_matrix")
-            if matrix is not None and label_map:
+            if matrix is not None and label_map and not preserve_saved_metrics:
                 result.update(compute_confusion_metrics(matrix, label_map))
             summary.append({"split": split, **{key: result.get(key) for key in
                            ("num_events", "loss", "accuracy", "balanced_accuracy", "macro_f1")}})
@@ -812,4 +817,172 @@ details{margin-top:30px}summary{cursor:pointer;font-weight:bold}
 
 
 __all__ = ["compute_confusion_metrics", "compute_binary_metrics", "write_classification_report",
-           "EvaluationScoreWriter", "read_evaluation_scores", "compare_classification_runs"]
+           "EvaluationScoreWriter", "read_evaluation_scores", "compare_classification_runs",
+           "compare_downstream_runs", "generate_downstream_report"]
+
+
+def _downstream_report_inputs(run: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Validate saved aggregates without loading a model, score shards or source data."""
+    def read(name):
+        path = run / name
+        hashes[name] = sha256_file(path)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    hashes: dict[str, str] = {}
+    try:
+        metrics = read("metrics.json")
+        # JSON's nonstandard NaN/Infinity must not reach scientific tables/plots.
+        json.dumps(metrics, allow_nan=False)
+        downstream, config = metrics["downstream"], metrics["config"]
+        if downstream.get("version", 1) != 1:
+            raise ValueError("unsupported downstream metadata version")
+        mode, view = downstream["mode"], metrics["view"]
+        if mode not in {"scratch", "linear_probe", "finetune"} or view not in {"FullReco", "L1T"}:
+            raise ValueError("unsupported downstream mode/view")
+        if config["downstream"]["mode"] != mode or config["data"]["view"] != view:
+            raise ValueError("mode/view disagree with saved configuration")
+        history = metrics.get("history")
+        if (run / "history.json").exists():
+            saved = read("history.json")
+            if history is not None and history != saved:
+                raise ValueError("history.json disagrees with metrics.json")
+            history = saved
+        if not isinstance(history, list) or not history:
+            raise ValueError("missing completed training history")
+        json.dumps(history, allow_nan=False)
+        if [row["epoch"] for row in history] != list(range(1, len(history) + 1)):
+            raise ValueError("history epochs must be consecutive starting at one")
+        losses = [row["validation"]["loss"] for row in history]
+        if not all(isinstance(loss, (int, float)) and math.isfinite(loss) for loss in losses):
+            raise ValueError("history validation losses must be finite")
+        best = min(history, key=lambda row: row["validation"]["loss"])
+        if metrics["best_epoch"] != best["epoch"] or metrics["best_validation_loss"] != best["validation"]["loss"]:
+            raise ValueError("best epoch/loss disagree with validation history")
+        metrics["history"] = history
+        if metrics.get("checkpoint_selection", "minimum validation loss") != "minimum validation loss":
+            raise ValueError("unsupported checkpoint selection protocol")
+        label_map = metrics["label_map"]
+        for split in ("validation", "test"):
+            result = metrics[split]
+            if not isinstance(result, dict) or "num_events" not in result:
+                raise ValueError(f"missing {split} evaluation")
+            if result.get("confusion_matrix") is not None:
+                derived = compute_confusion_metrics(result["confusion_matrix"], label_map)
+                for key in ("num_events", "accuracy", "balanced_accuracy", "macro_f1"):
+                    if result.get(key) is not None and not math.isclose(result[key], derived[key], rel_tol=1e-9, abs_tol=1e-12):
+                        raise ValueError(f"{split}.{key} disagrees with confusion matrix")
+            binary = result.get("binary")
+            if binary:
+                if label_map[binary["signal_process"]] != binary["signal_label"]:
+                    raise ValueError(f"{split} signal definition disagrees with label_map")
+                if binary["num_signal"] + binary["num_background"] != result["num_events"]:
+                    raise ValueError(f"{split} binary event counts disagree")
+                if binary.get("roc") and binary.get("roc_auc") is None:
+                    raise ValueError(f"{split} ROC requires a saved AUC")
+        return metrics, hashes
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise ValueError(f"Invalid downstream artifacts in {run}: {exc}") from exc
+
+
+def generate_downstream_report(run_dir: str | Path, *, output_dir: str | Path | None = None,
+                               overwrite: bool = False) -> dict[str, Any]:
+    """Render persisted downstream aggregates in a separate, reporter-owned directory.
+
+    No inference, score loading or checkpoint deserialization. Missing optional
+    metrics remain unavailable. Overwrite replaces only inventoried artifacts;
+    unrelated files and modified artifacts are protected. Do not run concurrently
+    with training or another reporter targeting the same directory.
+    """
+    import tempfile
+
+    run = Path(run_dir).expanduser().resolve()
+    output = Path(output_dir).expanduser().resolve() if output_dir is not None else run.with_name(run.name + "_plot")
+    if output == run or run in output.parents or output in run.parents:
+        raise ValueError("Report output must be separate from the training directory (not an ancestor or descendant)")
+    metrics, inputs = _downstream_report_inputs(run)
+    kind = "flowyforge.downstream_report"
+    previous: dict[str, str] = {}
+    if output.exists() and any(output.iterdir()):
+        if not overwrite:
+            raise FileExistsError(f"Report output exists: {output}; use --overwrite for reporter-owned artifacts")
+        marker = output / "report.json"
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError("--overwrite requires a reporter-owned report.json")
+        try:
+            old = json.loads(marker.read_text(encoding="utf-8"))
+            if old["kind"] != kind or old["version"] != 1 or old["run_dir"] != str(run):
+                raise ValueError("report ownership/source mismatch")
+            previous = old["artifacts"]
+            if not isinstance(previous, dict):
+                raise ValueError("invalid artifact inventory")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"Invalid reporter ownership: {exc}") from exc
+
+    def owned_path(name):
+        relative = Path(name)
+        allowed = name in {"downstream_report.html", "summary.csv"} or (
+            len(relative.parts) == 2 and (
+                relative.parts[0] == "plots" and relative.suffix in {".png", ".pdf"}
+                or relative.parts[0] == "tables" and relative.suffix == ".csv"))
+        if not allowed or relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"Unsafe report artifact: {name}")
+        path = output / relative
+        for parent in (path, *path.parents):
+            if parent == output:
+                break
+            if parent.is_symlink() or (parent != path and parent.exists() and not parent.is_dir()):
+                raise ValueError(f"Unsafe path/symlink in report artifact: {name}")
+        return path
+
+    for name, digest in previous.items():
+        path = owned_path(name)
+        if path.exists() and (not path.is_file() or sha256_file(path) != digest):
+            raise ValueError(f"Refusing to overwrite modified report artifact: {name}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".downstream-report-", dir=output.parent) as temp:
+        stage = Path(temp)
+        try:
+            page = write_classification_report(metrics, stage, preserve_saved_metrics=True)
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise ValueError(f"Invalid downstream plotting artifacts: {exc}") from exc
+        page.rename(stage / "downstream_report.html")
+        (stage / "summary.csv").write_bytes((stage / "tables/summary.csv").read_bytes())
+        parameters = dict(metrics["downstream"].get("parameters") or {})
+        if parameters.get("total") is not None and parameters.get("trainable") is not None:
+            parameters["frozen"] = parameters["total"] - parameters["trainable"]
+        availability = {split: {key: (metrics[split].get("binary") or {}).get(key) is not None
+                               for key in ("roc_auc", "operating_point")}
+                        for split in ("validation", "test")}
+        for split in availability:
+            availability[split].update({key: metrics[split].get(key) is not None
+                                       for key in ("loss", "accuracy", "macro_f1", "balanced_accuracy")})
+            availability[split]["signal_efficiency"] = ((metrics[split].get("binary") or {}).get("operating_point") or {}).get("signal_efficiency") is not None
+        result = {"kind": kind, "version": 1, "run_dir": str(run),
+                  "html": str(output / "downstream_report.html"),
+                  "view": metrics["view"], "mode": metrics["downstream"]["mode"],
+                  "parameters": parameters, "availability": availability,
+                  "inputs_sha256": inputs, "metrics": metrics,
+                  "limitations": ["Saved unweighted aggregates; no inference or raw data/score shard access.",
+                                  "Recorded checkpoint/partition fingerprints are not independently verified.",
+                                  "Online training differs from selected-checkpoint validation/test evaluation.",
+                                  "Test must not guide tuning. Softmax scores are not calibrated physical probabilities.",
+                                  "Small-sample operating points may be unavailable; single-seed results lack significance estimates."],
+                  "artifacts": {str(p.relative_to(stage)): sha256_file(p) for p in sorted(stage.rglob("*")) if p.is_file()}}
+        # Validate all destinations before publishing; never delete the output tree.
+        for name in result["artifacts"]:
+            destination = owned_path(name)
+            if destination.exists() and name not in previous:
+                raise FileExistsError(f"Refusing to overwrite unowned artifact: {destination}")
+        if any(sha256_file(run / name) != digest for name, digest in inputs.items()):
+            raise ValueError("Input artifacts changed during report generation; retry after training completes")
+        (stage / "report.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        output.mkdir(exist_ok=True)
+        for name in result["artifacts"]:
+            destination = owned_path(name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (stage / name).replace(destination)
+        for name in previous.keys() - result["artifacts"].keys():
+            owned_path(name).unlink(missing_ok=True)
+        (stage / "report.json").replace(output / "report.json")
+    return result

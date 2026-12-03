@@ -608,3 +608,32 @@ def test_prepared_fast_and_strict_full_pipeline_share_scientific_memberships(tmp
             with pytest.raises(ValueError, match="provenance"):
                 runner.run_classification(cfg, inspect_only=True)
     assert memberships[0] == memberships[1] and manifest_hashes[0] != manifest_hashes[1]
+
+
+def test_standalone_reports_from_existing_benchmark_without_inference(benchmark, tmp_path, monkeypatch):
+    from flowyforge.analysis.classification_report import generate_downstream_report
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Standalone reporting must not load weights, GPU state or Parquet rows")
+
+    monkeypatch.setattr(torch, "load", forbidden)
+    monkeypatch.setattr(torch.cuda, "is_available", forbidden)
+    monkeypatch.setattr(pq, "read_table", forbidden)
+    _, results, paths = benchmark
+    for view in ("FullReco", "L1T"):
+        for mode, directory in zip(MODES, paths[view]):
+            before = {str(p): sha256_file(p) for p in directory.rglob("*") if p.is_file()}
+            output = tmp_path / f"{view}_{mode}"
+            report = generate_downstream_report(directory, output_dir=output)
+            assert report["mode"] == mode and report["view"] == view
+            assert report["metrics"] == results[view][mode]
+            assert report["parameters"]["frozen"] == (report["parameters"]["total"] - report["parameters"]["trainable"])
+            for stem in ("learning_curves", "roc_validation", "roc_test", "confusion_test_counts"):
+                for extension in ("png", "pdf"):
+                    assert (output / f"plots/{stem}.{extension}").stat().st_size > 1000
+            for name in ("history", "summary", "per_class_test", "binary_test", "roc_test"):
+                assert (output / f"tables/{name}.csv").is_file()
+            assert (output / "summary.csv").read_bytes() == (output / "tables/summary.csv").read_bytes()
+            assert (output / "downstream_report.html").is_file()
+            assert (output / "report.json").is_file()
+            assert {str(p): sha256_file(p) for p in directory.rglob("*") if p.is_file()} == before
